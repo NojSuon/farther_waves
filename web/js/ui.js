@@ -1,32 +1,43 @@
-// DOM UI: HUD (throttled writes), toasts, port panels (market, fishmonger,
-// properties, shipyard), cargo, map, settings, fishing minigame, minimap.
+// DOM UI: HUD (throttled writes), toasts, port panels (market, fishmonger, contracts,
+// properties, shipyard), cargo, map, settings, title/pause menu, fishing minigame, minimap.
 import {
   BIOMES, CITIES, GOODS, SPECIES, WEATHER, UPGRADES, BUILDINGS, STATE as S,
-  N_GOODS, N_SPECIES, N_BIOMES, N_CITIES, N_BLD, N_UPG, FUNNY_MISSES,
+  N_GOODS, N_SPECIES, N_BIOMES, N_CITIES, N_BLD, N_UPG, MISSION_STRIDE, MAX_ACTIVE, OFFERS,
 } from './data.js';
 import { getQualitySetting, setQualitySetting } from './quality.js';
+import { t, L, lang, setLang, onLang, applyStatic } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
-const fmt = (n) => Math.floor(n).toLocaleString('en-US');
+const fmt = (n) => Math.floor(n).toLocaleString(lang === 'es' ? 'es-ES' : 'en-US');
 const fmt1 = (n) => (Math.round(n * 10) / 10).toFixed(1);
 const hex = (c) => '#' + c.toString(16).padStart(6, '0');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const CRATE_T = ['1', '1', '2', '1', '0.5', '2', '1', '0.5', '1', '0.5', '1', '1.5'];
+const TELE_KEYS = ['tAstern', 'tStop', 'tQ', 'tH', 'tTQ', 'tFull'];
+const TRACK_KEY = 'brassbait.track';
 
 export class UI {
   constructor(core, hooks) {
     this.core = core; this.e = core.e; this.hooks = hooks;
     this.cache = {};
     this.panelOpen = null;
+    this.reopen = null;
     this.tab = 'market';
     this.mg = null;
     this.toastEls = [];
+    this.target = null; // {x, z} waypoint for minimap/arrow
+    this.sawContracts = false;
+    try { this.tracked = +(localStorage.getItem(TRACK_KEY) ?? -1); } catch (_) { this.tracked = -1; }
     this.mapImg = this._bakeMap(640);
+    applyStatic();
     $('panel-close').onclick = () => this.closePanel();
     $('panel').addEventListener('pointerdown', (e) => { if (e.target.id === 'panel') this.closePanel(); });
     $('cargo-btn').onclick = () => this.openCargo();
+    $('tracker').onclick = () => this.openCargo();
     $('btn-map').onclick = () => this.openMap();
     $('minimap').onclick = () => this.openMap();
     $('btn-settings').onclick = () => this.openSettings();
+    $('btn-menu').onclick = () => hooks.onMenu(true);
     $('btn-full').onclick = () => {
       const d = document;
       if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
@@ -36,6 +47,11 @@ export class UI {
     $('mg-btn').onclick = () => this.mgHit();
     $('mg-bar').onpointerdown = () => this.mgHit();
     this.mm = $('minimap').getContext('2d');
+    onLang(() => {
+      this.cache = {};
+      if (this.panelOpen && this.reopen) this.reopen();
+      this.hooks.onLangChange && this.hooks.onLangChange();
+    });
   }
 
   // --------------------------------------------------------------- HUD
@@ -45,7 +61,7 @@ export class UI {
     this.cache[key] = v;
     $(id)[prop] = v;
   }
-  hud(st, money) {
+  hud(st, money, tele) {
     this.set('money', fmt(money));
     const hp = st[S.HULL] / st[S.HULL_MAX];
     this.set('hull-txt', `${Math.ceil(st[S.HULL])}`);
@@ -54,30 +70,34 @@ export class UI {
     const tod = st[S.TOD];
     const mins = Math.floor(tod * 24 * 60);
     const hh = String(Math.floor(mins / 60)).padStart(2, '0'), mm = String(Math.floor(mins % 60 / 10) * 10).padStart(2, '0');
-    this.set('clock', `Day ${st[S.DAY]} · ${hh}:${mm}`);
+    this.set('clock', `${t('day', { d: st[S.DAY] })} · ${hh}:${mm}`);
     this.set('clock-icon', st[S.NIGHT] ? '🌙' : '☀️');
     const b = st[S.BIOME], w = st[S.WTYPE], wi = st[S.WINT];
-    this.set('zone-name', BIOMES[b].name);
-    const wtxt = w && wi > 0.05 ? `${WEATHER[w].emo} ${WEATHER[w].name}` : `${st[S.NIGHT] ? '🌙 Calm night' : '☀️ Fair weather'}`;
+    this.set('zone-name', L.biome(b));
+    const wtxt = w && wi > 0.05 ? `${WEATHER[w].emo} ${L.weather(w)}` : t(st[S.NIGHT] ? 'calmNight' : 'fair');
     this.set('weather', wtxt);
-    const bad = w && wi > 0.05 ? 'weather bad' : 'weather';
-    this.set('weather', bad, 'className');
+    this.set('weather', w && wi > 0.05 ? 'weather bad' : 'weather', 'className');
     const used = st[S.CARGO], cap = st[S.CAP];
     this.set('cargo-txt', `${fmt1(used)} / ${cap} t`);
-    let goodsT = 0;
-    // goods weight share: total - fish
     let fishT = 0; const cf = this.core.cargoFish;
     for (let i = 0; i < cf.length; i++) fishT += cf[i];
-    goodsT = used - fishT;
+    const goodsT = used - fishT;
     const gw = `${Math.min(100, (goodsT / cap) * 100).toFixed(1)}%`, fw = `${Math.min(100, (fishT / cap) * 100).toFixed(1)}%`;
     if (this.cache.gw !== gw) { this.cache.gw = gw; $('cargo-goods').style.width = gw; }
     if (this.cache.fw !== fw) { this.cache.fw = fw; $('cargo-fish').style.width = fw; }
     const full = used >= cap - 0.05;
     if (this.cache.full !== full) { this.cache.full = full; document.querySelector('.cargo-bar').classList.toggle('full', full); }
-    const sp = st[S.SPEED];
-    this.set('speed-txt', `${Math.abs(sp * 1.94).toFixed(0)} kn`);
-    const r = sp / st[S.MAX_SPEED];
-    this.set('telegraph', r < -0.05 ? 'ASTERN' : r < 0.05 ? 'STOP' : r < 0.4 ? 'SLOW' : r < 0.8 ? 'HALF' : 'FULL AHEAD');
+    this.set('speed-txt', `${Math.abs(st[S.SPEED] * 1.94).toFixed(0)} kn`);
+    this.set('telegraph', t(TELE_KEYS[tele + 1]));
+    // contract tracker
+    const m = this.tracked >= 0 ? this.mission(this.tracked) : null;
+    let tr = '';
+    if (m && m.state === 2) {
+      const left = m.deadline - st[S.DAY];
+      tr = `📜 ${this.taskText(m)} · ${left <= 0 ? t('lastDay') : t('daysLeft', { n: left })}`;
+    }
+    this.set('tracker', tr);
+    this.set('tracker', !tr, 'hidden');
   }
   action(kind, label) {
     const k = kind ? `${kind}|${label}` : '';
@@ -96,7 +116,36 @@ export class UI {
     $('toasts').appendChild(el);
     this.toastEls.push(el);
     while (this.toastEls.length > 3) this.toastEls.shift().remove();
-    setTimeout(() => { el.remove(); this.toastEls = this.toastEls.filter((x) => x !== el); }, 3800);
+    setTimeout(() => { el.remove(); this.toastEls = this.toastEls.filter((x) => x !== el); }, 4200);
+    this.hooks.onToast && this.hooks.onToast(cls);
+  }
+
+  // --------------------------------------------------------------- contracts (data)
+  mission(i) {
+    const o = i * MISSION_STRIDE, a = this.core.missions;
+    return { slot: i, kind: a[o], item: a[o + 1], qty: a[o + 2], dest: a[o + 3], origin: a[o + 4], reward: a[o + 5], deadline: a[o + 6], npc: a[o + 7], state: a[o + 8] };
+  }
+  offer(c, k) { return this.mission(MAX_ACTIVE + c * OFFERS + k); }
+  activeMissions() { const r = []; for (let i = 0; i < MAX_ACTIVE; i++) { const m = this.mission(i); if (m.state === 2) r.push(m); } return r; }
+  itemName(m) { return m.kind === 1 ? L.species(m.item) : L.good(m.item); }
+  itemEmo(m) { return m.kind === 1 ? SPECIES[m.item].emo : GOODS[m.item].emo; }
+  taskText(m) {
+    const v = { q: m.kind === 1 ? fmt1(m.qty) : m.qty, emo: this.itemEmo(m), item: this.itemName(m), c: CITIES[m.dest].name };
+    return t(m.kind === 1 ? 'taskFish' : 'taskGoods', v);
+  }
+  haveFor(m) {
+    if (m.kind === 0) return this.core.cargoGoods[m.item];
+    let s = 0; for (let b = 0; b < N_BIOMES; b++) s += this.core.cargoFish[m.item * N_BIOMES + b];
+    return s;
+  }
+  setTracked(slot) {
+    this.tracked = slot;
+    try { localStorage.setItem(TRACK_KEY, String(slot)); } catch (_) { /* ignore */ }
+  }
+  trackedMission() {
+    if (this.tracked < 0) return null;
+    const m = this.mission(this.tracked);
+    return m.state === 2 ? m : null;
   }
 
   // --------------------------------------------------------------- minimap & map
@@ -127,7 +176,7 @@ export class UI {
     ctx.putImageData(img, 0, 0);
     return c;
   }
-  minimap(st) {
+  minimap(st, time) {
     const ctx = this.mm, W = ctx.canvas.width, core = this.core, half = core.half;
     const span = 1100; // world units across
     const N = this.mapImg.width, s = N / (2 * half);
@@ -137,7 +186,10 @@ export class UI {
     ctx.drawImage(this.mapImg, sx, sz, span * s, span * s, 0, 0, W, W);
     const k = W / span;
     const toPx = (x, z) => [(x - bx) * k + W / 2, (z - bz) * k + W / 2];
-    // spots (visible only)
+    const clampR = (px, py, R) => {
+      const dx = px - W / 2, dy = py - W / 2, d = Math.hypot(dx, dy);
+      return d > R ? [W / 2 + dx / d * R, W / 2 + dy / d * R] : [px, py];
+    };
     const sp = core.spots;
     for (let i = 0; i < core.spotCount; i++) {
       const o = i * 8;
@@ -148,13 +200,17 @@ export class UI {
     }
     for (let c = 0; c < N_CITIES; c++) {
       const city = core.city(c);
-      let [px, py] = toPx(city.dock[0], city.dock[1]);
-      const dx = px - W / 2, dy = py - W / 2, d = Math.hypot(dx, dy), R = W / 2 - 8;
-      if (d > R) { px = W / 2 + dx / d * R; py = W / 2 + dy / d * R; }
+      const [px, py] = clampR(...toPx(city.dock[0], city.dock[1]), W / 2 - 8);
       ctx.fillStyle = '#d4a93a'; ctx.strokeStyle = '#2a1d12'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(px, py, 4.5, 0, 7); ctx.fill(); ctx.stroke();
     }
-    // boat arrow
+    if (this.target) {
+      const [px, py] = clampR(...toPx(this.target.x, this.target.z), W / 2 - 10);
+      const r = 6 + Math.sin(time * 5) * 1.5;
+      ctx.strokeStyle = '#ffe680'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(px, py, r, 0, 7); ctx.stroke();
+      ctx.fillStyle = '#ff5a3c'; ctx.beginPath(); ctx.arc(px, py, 2.5, 0, 7); ctx.fill();
+    }
     const h = st[S.HEADING];
     ctx.save(); ctx.translate(W / 2, W / 2); ctx.rotate(h);
     ctx.fillStyle = '#ff5a3c'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
@@ -163,9 +219,10 @@ export class UI {
   }
 
   // --------------------------------------------------------------- panels
-  openPanel(kind, head, tabs, render) {
+  openPanel(kind, head, tabs, render, reopen) {
     this.panelOpen = kind;
     this.render = render;
+    this.reopen = reopen || null;
     $('panel-head').innerHTML = head;
     const tb = $('panel-tabs');
     tb.innerHTML = '';
@@ -174,7 +231,7 @@ export class UI {
         const b = document.createElement('button');
         b.textContent = label;
         b.className = id === this.tab ? 'on' : '';
-        b.onclick = () => { this.tab = id; [...tb.children].forEach((x) => x.classList.toggle('on', x === b)); this.refresh(); };
+        b.onclick = () => { this.tab = id; if (id === 'contracts') this.sawContracts = true; [...tb.children].forEach((x) => x.classList.toggle('on', x === b)); this.refresh(); };
         tb.appendChild(b);
       }
     }
@@ -194,7 +251,7 @@ export class UI {
     b.className = `brass-btn ${cls}`;
     b.innerHTML = label;
     b.disabled = disabled;
-    b.onclick = (ev) => { ev.stopPropagation(); fn(); this.refresh(); };
+    b.onclick = (ev) => { ev.stopPropagation(); this.hooks.onClick && this.hooks.onClick(); fn(); this.refresh(); };
     return b;
   }
   row(cells, btns, cls = '') {
@@ -205,51 +262,54 @@ export class UI {
     return r;
   }
   err(code) {
-    const m = { '-1': 'Not enough coins, captain.', '-2': 'The hold is full!', '-3': 'Out of stock here.', '-4': 'You need to be docked.' }[code];
-    if (m) this.toast(m, 'warn');
+    const m = { '-1': 'errCoins', '-2': 'errHold', '-3': 'errStock', '-4': 'errDock' }[code];
+    if (m) this.toast(t(m), 'warn');
   }
+  coins() { this.hooks.onCoins && this.hooks.onCoins(); }
 
   openPort(c) {
     const city = this.core.city(c);
-    const head = `<h2>⚓ ${esc(CITIES[c].name)}</h2><p>${esc(BIOMES[city.biome].name)} — ${esc(CITIES[c].blurb)}</p>`;
+    const head = `<h2>⚓ ${esc(CITIES[c].name)}</h2><p>${esc(L.biome(city.biome))} — ${esc(L.blurb(c))}</p>`;
     this.tab = this.tab || 'market';
-    this.openPanel('port', head, [['market', '🏪 Market'], ['fish', '🐟 Fishmonger'], ['props', '🏭 Properties'], ['yard', '🔧 Shipyard']], (body) => {
+    if (this.tab === 'contracts') this.sawContracts = true;
+    this.openPanel('port', head, [['market', t('tabMarket')], ['fish', t('tabFish')], ['contracts', t('tabContracts')], ['props', t('tabProps')], ['yard', t('tabYard')]], (body) => {
       if (this.tab === 'market') this._market(body, c);
       else if (this.tab === 'fish') this._fish(body, c);
+      else if (this.tab === 'contracts') this._contracts(body, c);
       else if (this.tab === 'props') this._props(body, c);
       else this._yard(body, c);
-    });
+    }, () => this.openPort(c));
   }
 
-  _summary(body) {
+  _summary(body, extra = '') {
     const d = document.createElement('div');
     d.className = 'summary';
     const st = this.core.state;
-    d.innerHTML = `<span>🪙 <b>${fmt(this.core.money())}</b></span><span>📦 ${fmt1(st[S.CARGO])} / ${st[S.CAP]} t</span><span>🛡️ ${Math.ceil(st[S.HULL])} / ${st[S.HULL_MAX]}</span>`;
+    d.innerHTML = `<span>🪙 <b>${fmt(this.core.money())}</b></span><span>📦 ${fmt1(st[S.CARGO])} / ${st[S.CAP]} t</span><span>🛡️ ${Math.ceil(st[S.HULL])} / ${st[S.HULL_MAX]}</span>${extra}`;
     body.appendChild(d);
   }
 
   _market(body, c) {
     const core = this.core, e = this.e;
     this._summary(body);
-    body.insertAdjacentHTML('beforeend', '<p class="note">Goods are cheapest where they\'re made and pay more the farther you haul them.</p>');
-    body.appendChild(this.row([{ html: 'Good' }, { html: 'Buy / Sell' }, { html: 'Stock · Hold', cls: 'hide-sm' }], null, 'head'));
+    body.insertAdjacentHTML('beforeend', `<p class="note">${t('marketNote')}</p>`);
+    body.appendChild(this.row([{ html: t('colGood') }, { html: t('colBuySell') }, { html: t('colStock'), cls: 'hide-sm' }], null, 'head'));
     const minP = [];
     for (let g = 0; g < N_GOODS; g++) { let m = Infinity; for (let k = 0; k < N_CITIES; k++) m = Math.min(m, core.prices[k * N_GOODS + g]); minP.push(m); }
     for (let g = 0; g < N_GOODS; g++) {
       const buy = e.buy_price(c, g), sell = e.sell_price(c, g);
       const stock = Math.floor(core.stock[c * N_GOODS + g]), have = core.cargoGoods[g];
       const ratio = core.prices[c * N_GOODS + g] / minP[g];
-      const tag = stock > 0 ? '<span class="tag cheap">made here</span>' : ratio > 2.6 ? '<span class="tag hot">🔥 in demand</span>' : '';
+      const tag = stock > 0 ? `<span class="tag cheap">${t('madeHere')}</span>` : ratio > 2.6 ? `<span class="tag hot">${t('inDemand')}</span>` : '';
       body.appendChild(this.row([
-        { html: `<span class="name"><span class="emo">${GOODS[g].emo}</span><span>${GOODS[g].name} ${tag}<span class="sub">${['1', '1', '2', '1', '0.5', '2', '1', '0.5', '1', '0.5', '1', '1.5'][g]} t / crate</span></span></span>` },
+        { html: `<span class="name"><span class="emo">${GOODS[g].emo}</span><span>${L.good(g)} ${tag}<span class="sub">${t('perCrate', { w: CRATE_T[g] })}</span></span></span>` },
         { html: `${stock > 0 ? `<span class="down">${fmt(buy)}</span>` : '—'} / <span class="up">${fmt(sell)}</span>` },
         { html: `${stock} · <b>${have}</b>`, cls: 'hide-sm' },
       ], [
-        stock > 0 && this.btn('Buy 1', () => { const r = e.buy(c, g, 1); if (r < 0) this.err(r); }),
-        stock > 0 && this.btn('Buy 5', () => { const r = e.buy(c, g, 5); if (r < 0) this.err(r); }),
-        have > 0 && this.btn('Sell 1', () => { e.sell(c, g, 1); }, 'copper'),
-        have > 0 && this.btn('Sell all', () => { const n = e.sell(c, g, have); this.toast(`Sold ${n} × ${GOODS[g].name}`, 'good'); }, 'copper'),
+        stock > 0 && this.btn(t('buy1'), () => { const r = e.buy(c, g, 1); if (r < 0) this.err(r); else this.coins(); }),
+        stock > 0 && this.btn(t('buy5'), () => { const r = e.buy(c, g, 5); if (r < 0) this.err(r); else this.coins(); }),
+        have > 0 && this.btn(t('sell1'), () => { e.sell(c, g, 1); this.coins(); }, 'copper'),
+        have > 0 && this.btn(t('sellAll'), () => { const n = e.sell(c, g, have); this.coins(); this.toast(t('sold', { n, g: L.good(g) }), 'good'); }, 'copper'),
       ]));
     }
   }
@@ -262,41 +322,109 @@ export class UI {
     for (let s = 0; s < N_SPECIES; s++) {
       let tons = 0, val = 0;
       for (let b = 0; b < N_BIOMES; b++) {
-        const t = core.cargoFish[s * N_BIOMES + b];
-        if (t > 0) { tons += t; val += t * e.fish_price(c, s, b); }
+        const tt = core.cargoFish[s * N_BIOMES + b];
+        if (tt > 0) { tons += tt; val += tt * e.fish_price(c, s, b); }
       }
       if (tons <= 0) continue;
       any = true; total += val;
       rows.push(this.row([
-        { html: `<span class="name"><span class="emo">${SPECIES[s].emo}</span><span>${SPECIES[s].name}<span class="sub">${fmt1(tons)} t</span></span></span>` },
+        { html: `<span class="name"><span class="emo">${SPECIES[s].emo}</span><span>${L.species(s)}<span class="sub">${fmt1(tons)} t</span></span></span>` },
         { html: `<span class="up">${fmt(val)} 🪙</span>` },
         { html: `${fmt(val / tons)}/t`, cls: 'hide-sm' },
-      ], [this.btn('Sell', () => { const v = e.sell_fish(c, s); this.toast(`Sold ${SPECIES[s].name} for ${fmt(v)} coins`, 'good'); }, 'copper')]));
+      ], [this.btn(t('sell'), () => { const v = e.sell_fish(c, s); this.coins(); this.toast(t('soldFish', { s: L.species(s), n: fmt(v) }), 'good'); }, 'copper')]));
     }
     if (any) {
       const top = document.createElement('div');
       top.className = 'summary';
-      top.appendChild(Object.assign(document.createElement('span'), { innerHTML: `Catch worth here: <b class="up">${fmt(total)} 🪙</b>` }));
-      top.appendChild(this.btn('Sell all fish', () => { const v = e.sell_fish(c, 99); this.toast(`The fishmonger pays ${fmt(v)} coins!`, 'good'); }, 'copper big'));
+      top.appendChild(Object.assign(document.createElement('span'), { innerHTML: `${t('catchWorth')} <b class="up">${fmt(total)} 🪙</b>` }));
+      top.appendChild(this.btn(t('sellAllFish'), () => { const v = e.sell_fish(c, 99); this.coins(); this.toast(t('mongerPays', { n: fmt(v) }), 'good'); }, 'copper big'));
       body.appendChild(top);
-      body.appendChild(this.row([{ html: 'Fish' }, { html: 'Value here' }, { html: 'Per ton', cls: 'hide-sm' }], null, 'head'));
+      body.appendChild(this.row([{ html: t('colFish') }, { html: t('colValue') }, { html: t('colPerTon'), cls: 'hide-sm' }], null, 'head'));
       rows.forEach((r) => body.appendChild(r));
     } else {
-      body.insertAdjacentHTML('beforeend', '<p class="note">Your hold smells suspiciously fresh. Go catch something!</p>');
+      body.insertAdjacentHTML('beforeend', `<p class="note">${t('emptyFish')}</p>`);
     }
-    // teach the distance mechanic
-    let tbl = '<p class="note"><b>Far-catch bonus</b> — fish sell for more the farther from their home waters:</p><div class="cards">';
+    let tbl = `<p class="note">${t('farBonus')}</p><div class="cards">`;
     for (let b = 0; b < N_BIOMES; b++) {
       const m = e.fish_dist_multiplier(b, c);
-      tbl += `<div class="card" style="padding:6px 8px"><span>${BIOMES[b].name}: <b class="${m >= 1 ? 'up' : 'down'}">×${m.toFixed(2)}</b></span></div>`;
+      tbl += `<div class="card" style="padding:6px 8px"><span>${L.biome(b)}: <b class="${m >= 1 ? 'up' : 'down'}">×${m.toFixed(2)}</b></span></div>`;
     }
     body.insertAdjacentHTML('beforeend', tbl + '</div>');
+  }
+
+  // ---- contracts
+  _npcBlock(m, says) {
+    const days = m.deadline - this.core.state[S.DAY];
+    const due = `${t('dueDay', { d: m.deadline })} · ${days <= 0 ? t('lastDay') : t('daysLeft', { n: days })}`;
+    return `<div class="npc"><div class="face">${L.npcEmo(m.origin, m.npc)}</div><div>
+      <div class="who">${esc(L.npc(m.origin, m.npc))} <small>· ${L.npcTitle(m.npc)}, ${esc(CITIES[m.origin].name)}</small></div>
+      ${says ? `<div class="says">“${esc(L.say(m, CITIES[m.dest].name, this.itemName(m)))}”</div>` : ''}
+      <div class="task">${esc(this.taskText(m))}</div>
+      <div class="task meta">${t('reward')}: <b class="up">${fmt(m.reward)} 🪙</b> · ${due}</div></div></div>`;
+  }
+  _activeCards(body, here) {
+    const act = this.activeMissions();
+    body.insertAdjacentHTML('beforeend', `<p class="note"><b>${t('active', { n: act.length })}</b></p>`);
+    if (!act.length) { body.insertAdjacentHTML('beforeend', `<p class="note">${t('noActive')}</p>`); return; }
+    const cards = document.createElement('div');
+    cards.className = 'cards';
+    for (const m of act) {
+      const card = document.createElement('div');
+      card.className = `card${this.tracked === m.slot ? ' tracked' : ''}`;
+      const have = this.haveFor(m);
+      card.innerHTML = this._npcBlock(m, false) + `<div class="task meta">${t('haveCargo', { n: m.kind === 1 ? fmt1(have) + ' t' : have })}</div>`;
+      const btns = document.createElement('div');
+      btns.className = 'btns';
+      if (here === m.dest) {
+        btns.appendChild(this.btn(`📦 ${t('deliver')}`, () => {
+          const r = this.e.deliver_mission(m.slot);
+          if (r === -2) this.toast(t('errCargo'), 'warn');
+          else if (r === -4) this.toast(t('errDest', { c: CITIES[m.dest].name }), 'warn');
+          else if (r > 0) { this.coins(); this.toast(t('paid', { npc: L.npc(m.origin, m.npc), n: fmt(r) }), 'good'); this.hooks.onDelivered && this.hooks.onDelivered(); }
+        }, 'green', have + 1e-3 < m.qty));
+      }
+      btns.appendChild(this.btn(this.tracked === m.slot ? t('tracking') : `📍 ${t('track')}`, () => this.setTracked(m.slot), '', this.tracked === m.slot));
+      btns.appendChild(this.btn(t('abandon'), () => {
+        this.e.abandon_mission(m.slot);
+        if (this.tracked === m.slot) this.setTracked(-1);
+        this.toast(t('abandoned', { npc: L.npc(m.origin, m.npc) }));
+      }, 'copper'));
+      card.appendChild(btns);
+      cards.appendChild(card);
+    }
+    body.appendChild(cards);
+  }
+  _contracts(body, c) {
+    this._summary(body, `<span>⭐ ${t('renown')} <b>${this.core.state[S.RENOWN]}</b></span>`);
+    body.insertAdjacentHTML('beforeend', `<p class="note">${t('contractsNote')}</p>`);
+    this._activeCards(body, c);
+    body.insertAdjacentHTML('beforeend', `<p class="note"><b>📌 ${t('offersHere')}</b></p>`);
+    const cards = document.createElement('div');
+    cards.className = 'cards';
+    let n = 0;
+    const full = this.activeMissions().length >= MAX_ACTIVE;
+    for (let k = 0; k < OFFERS; k++) {
+      const m = this.offer(c, k);
+      if (m.state !== 1) continue;
+      n++;
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = this._npcBlock(m, true);
+      card.appendChild(this.btn(`✍️ ${t('accept')}`, () => {
+        const r = this.e.accept_mission(c, k);
+        if (r === -1) this.toast(t('errSlots'), 'warn');
+        else if (r === -4) this.err(-4);
+        else if (r >= 0) { this.setTracked(r); this.toast(t('accepted', { c: CITIES[m.dest].name }), 'good'); this.hooks.onAccepted && this.hooks.onAccepted(); }
+      }, '', full));
+      cards.appendChild(card);
+    }
+    if (!n) body.insertAdjacentHTML('beforeend', `<p class="note">${t('noOffers')}</p>`);
+    else body.appendChild(cards);
   }
 
   _props(body, c) {
     const core = this.core, e = this.e;
     this._summary(body);
-    // warehouse
     let wh = '', whN = 0;
     for (let g = 0; g < N_GOODS; g++) {
       const n = Math.floor(core.warehouse[c * N_GOODS + g]);
@@ -304,10 +432,10 @@ export class UI {
     }
     const w = document.createElement('div');
     w.className = 'summary';
-    w.innerHTML = `<span>🏚️ Warehouse: ${whN ? wh : '<i>empty</i>'}</span>`;
-    if (whN) w.appendChild(this.btn('Load into hold', () => { const n = e.collect_warehouse(c); if (n < 0) this.err(n); else if (n === 0) this.err(-2); else this.toast(`Loaded ${n} crates`, 'good'); }, 'green'));
+    w.innerHTML = `<span>${t('warehouse')} ${whN ? wh : `<i>${t('empty')}</i>`}</span>`;
+    if (whN) w.appendChild(this.btn(t('loadHold'), () => { const n = e.collect_warehouse(c); if (n < 0) this.err(n); else if (n === 0) this.err(-2); else this.toast(t('loaded', { n }), 'good'); }, 'green'));
     body.appendChild(w);
-    body.insertAdjacentHTML('beforeend', '<p class="note">Buy buildings in this port: free repairs, passive income, or factories that fill your warehouse with goods to sell in distant ports.</p>');
+    body.insertAdjacentHTML('beforeend', `<p class="note">${t('propsNote')}</p>`);
     const cards = document.createElement('div');
     cards.className = 'cards';
     for (let b = 0; b < N_BLD; b++) {
@@ -315,11 +443,11 @@ export class UI {
       const cost = e.building_cost(b);
       const card = document.createElement('div');
       card.className = 'card';
-      card.innerHTML = `<h3>${BUILDINGS[b].emo} ${BUILDINGS[b].name}</h3><p>${BUILDINGS[b].desc}</p>`;
-      if (own) card.insertAdjacentHTML('beforeend', '<span class="owned">✓ Owned</span>');
-      else card.appendChild(this.btn(`Buy · ${fmt(cost)} 🪙`, () => {
+      card.innerHTML = `<h3>${BUILDINGS[b].emo} ${L.bld(b)}</h3><p>${L.bldDesc(b)}</p>`;
+      if (own) card.insertAdjacentHTML('beforeend', `<span class="owned">${t('owned')}</span>`);
+      else card.appendChild(this.btn(t('buyFor', { n: fmt(cost) }), () => {
         const r = e.buy_building(c, b);
-        if (r < 0) this.err(r); else { this.toast(`${BUILDINGS[b].name} purchased in ${CITIES[c].name}!`, 'good'); this.hooks.onOwned(); }
+        if (r < 0) this.err(r); else { this.coins(); this.toast(t('bought', { b: L.bld(b), c: CITIES[c].name }), 'good'); this.hooks.onOwned(); }
       }, '', core.money() < cost));
       cards.appendChild(card);
     }
@@ -331,28 +459,28 @@ export class UI {
     this._summary(body);
     const cost = e.repair_cost(c);
     const missing = st[S.HULL_MAX] - st[S.HULL];
-    const dock = core.owned[c * N_BLD] ? ' <span class="tag cheap">Dry Dock: free</span>' : '';
+    const dock = core.owned[c * N_BLD] ? ` <span class="tag cheap">${t('dryFree')}</span>` : '';
     const rep = document.createElement('div');
     rep.className = 'summary';
-    rep.innerHTML = `<span>🛡️ Hull ${Math.ceil(st[S.HULL])} / ${st[S.HULL_MAX]}${dock}</span>`;
-    rep.appendChild(this.btn(missing < 0.5 ? 'Shipshape!' : cost === 0 ? 'Repair (free)' : `Repair · ${fmt(cost)} 🪙`, () => {
+    rep.innerHTML = `<span>🛡️ ${t('hull')} ${Math.ceil(st[S.HULL])} / ${st[S.HULL_MAX]}${dock}</span>`;
+    rep.appendChild(this.btn(missing < 0.5 ? t('shipshape') : cost === 0 ? t('repairFree') : t('repairFor', { n: fmt(cost) }), () => {
       const r = e.repair(c);
-      if (r < 0) this.err(r); else this.toast(r === 0 ? 'Patched up for free!' : `Repaired for ${fmt(r)} coins`, 'good');
+      if (r < 0) this.err(r); else { this.toast(r === 0 ? t('patched') : t('repaired', { n: fmt(r) }), 'good'); this.hooks.onRepair && this.hooks.onRepair(); }
     }, 'green', missing < 0.5));
     body.appendChild(rep);
     const cards = document.createElement('div');
     cards.className = 'cards';
-    for (let t = 0; t < N_UPG; t++) {
-      const lvl = e.upgrade_level(t), uc = e.upgrade_cost(t), U = UPGRADES[t];
+    for (let u = 0; u < N_UPG; u++) {
+      const lvl = e.upgrade_level(u), uc = e.upgrade_cost(u), U = UPGRADES[u];
       const card = document.createElement('div');
       card.className = 'card';
       const pips = Array.from({ length: 4 }, (_, i) => `<i class="${i < lvl ? 'on' : ''}"></i>`).join('');
       const now = `${U.vals[lvl]}${U.unit}`, next = lvl < 4 ? `${U.vals[lvl + 1]}${U.unit}` : '';
-      card.innerHTML = `<h3>${U.emo} ${U.name}</h3><div class="pips">${pips}</div><p>Now: <b>${U.lv[lvl]}</b>${t < 4 ? ` (${U.stat} ${now})` : ''}${lvl < 4 ? `<br>Next: ${U.lv[lvl + 1]}${t < 4 ? ` (${next})` : ''}` : ''}</p>`;
-      if (lvl >= 4) card.insertAdjacentHTML('beforeend', '<span class="owned">★ Maxed out</span>');
-      else card.appendChild(this.btn(`Upgrade · ${fmt(uc)} 🪙`, () => {
-        const r = e.upgrade(t);
-        if (r < 0) this.err(r); else { this.toast(`${U.name}: ${U.lv[r]}!`, 'good'); this.hooks.onUpgrade(); }
+      card.innerHTML = `<h3>${U.emo} ${L.upg(u)}</h3><div class="pips">${pips}</div><p>${t('now')}: <b>${L.upgLv(u, lvl)}</b>${u < 4 ? ` (${L.upgStat(u)} ${now})` : ''}${lvl < 4 ? `<br>${t('next')}: ${L.upgLv(u, lvl + 1)}${u < 4 ? ` (${next})` : ''}` : ''}</p>`;
+      if (lvl >= 4) card.insertAdjacentHTML('beforeend', `<span class="owned">${t('maxed')}</span>`);
+      else card.appendChild(this.btn(t('upgradeFor', { n: fmt(uc) }), () => {
+        const r = e.upgrade(u);
+        if (r < 0) this.err(r); else { this.toast(`${L.upg(u)}: ${L.upgLv(u, r)}!`, 'good'); this.hooks.onUpgrade(); }
       }, '', core.money() < uc));
       cards.appendChild(card);
     }
@@ -360,7 +488,7 @@ export class UI {
   }
 
   openCargo() {
-    this.openPanel('cargo', '<h2>📦 Cargo Hold</h2><p>Tons are tons. Whales are very many tons.</p>', null, (body) => {
+    this.openPanel('cargo', `<h2>${t('cargoTitle')}</h2><p>${t('cargoSub')}</p>`, null, (body) => {
       const core = this.core, e = this.e;
       this._summary(body);
       let any = false;
@@ -368,23 +496,25 @@ export class UI {
         const n = core.cargoGoods[g];
         if (!n) continue;
         any = true;
-        body.appendChild(this.row([{ html: `<span class="name"><span class="emo">${GOODS[g].emo}</span>${GOODS[g].name}</span>` }, { html: `${n} crates` }, { html: '', cls: 'hide-sm' }],
-          [this.btn('🗑 Dump 1', () => e.dump_good(g, 1), 'copper')]));
+        body.appendChild(this.row([{ html: `<span class="name"><span class="emo">${GOODS[g].emo}</span>${L.good(g)}</span>` }, { html: t('crates', { n }) }, { html: '', cls: 'hide-sm' }],
+          [this.btn(t('dump1'), () => e.dump_good(g, 1), 'copper')]));
       }
       for (let s = 0; s < N_SPECIES; s++) {
         let tons = 0;
         for (let b = 0; b < N_BIOMES; b++) tons += core.cargoFish[s * N_BIOMES + b];
         if (tons <= 0) continue;
         any = true;
-        body.appendChild(this.row([{ html: `<span class="name"><span class="emo">${SPECIES[s].emo}</span>${SPECIES[s].name}</span>` }, { html: `${fmt1(tons)} t` }, { html: '', cls: 'hide-sm' }],
-          [this.btn('🗑 Release', () => { e.dump_fish(s); this.toast(`The ${SPECIES[s].name} swims off, grateful.`); }, 'copper')]));
+        body.appendChild(this.row([{ html: `<span class="name"><span class="emo">${SPECIES[s].emo}</span>${L.species(s)}</span>` }, { html: `${fmt1(tons)} t` }, { html: '', cls: 'hide-sm' }],
+          [this.btn(t('release'), () => { e.dump_fish(s); this.toast(t('released', { s: L.species(s) })); }, 'copper')]));
       }
-      if (!any) body.insertAdjacentHTML('beforeend', '<p class="note">Empty. Echoes nicely though.</p>');
-    });
+      if (!any) body.insertAdjacentHTML('beforeend', `<p class="note">${t('cargoEmpty')}</p>`);
+      const docked = core.state[S.DOCKED];
+      this._activeCards(body, docked >= 0 ? docked : -1);
+    }, () => this.openCargo());
   }
 
   openMap() {
-    this.openPanel('map', '<h2>🗺️ Chart of the Brass Ocean</h2>', null, (body) => {
+    this.openPanel('map', `<h2>${t('mapTitle')}</h2>`, null, (body) => {
       const wrap = document.createElement('div');
       wrap.className = 'map-wrap';
       const cv = document.createElement('canvas');
@@ -403,7 +533,6 @@ export class UI {
         ctx.strokeText(CITIES[c].name, x, y - 12); ctx.fillStyle = '#f2e4c2'; ctx.fillText(CITIES[c].name, x, y - 12);
         if (owned) { ctx.font = '12px sans-serif'; ctx.fillText(owned, x, y + 22); ctx.font = '15px Rye, Georgia, serif'; }
       }
-      // weather per biome
       const wv = core.weather;
       ctx.font = '22px sans-serif';
       const centers = [[0, 1400], [0, 950], [-1150, 100], [-350, -1200], [1150, 100], [1000, -1100], [0, 0]];
@@ -411,61 +540,67 @@ export class UI {
         const w = wv[b * 3], i = wv[b * 3 + 1];
         if (w && i > 0.1) ctx.fillText(WEATHER[w].emo, (centers[b][0] + half) * k + 30, (centers[b][1] + half) * k + 40);
       }
+      if (this.target) {
+        const x = (this.target.x + half) * k, y = (this.target.z + half) * k;
+        ctx.strokeStyle = '#ffe680'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(x, y, 13, 0, 7); ctx.stroke();
+        ctx.font = '13px Rye, Georgia, serif'; ctx.fillStyle = '#ffe680'; ctx.fillText(`📍 ${t('mapTarget')}`, x, y + 30);
+      }
       const st = core.state;
       const bx = (st[S.X] + half) * k, by = (st[S.Z] + half) * k;
       ctx.save(); ctx.translate(bx, by); ctx.rotate(st[S.HEADING]);
       ctx.fillStyle = '#ff5a3c'; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(-8, 7); ctx.lineTo(-4, 0); ctx.lineTo(-8, -7); ctx.closePath(); ctx.fill(); ctx.stroke();
       ctx.restore();
-      body.insertAdjacentHTML('beforeend', '<p class="note" style="text-align:center">North is up. The south ends in an ice wall; the pelicans refuse to go further.</p>');
-    });
+      body.insertAdjacentHTML('beforeend', `<p class="note" style="text-align:center">${t('mapNote')}</p>`);
+    }, () => this.openMap());
   }
 
   openSettings() {
-    this.openPanel('settings', '<h2>⚙️ Engine Room</h2>', null, (body) => {
+    this.openPanel('settings', `<h2>${t('settingsTitle')}</h2>`, null, (body) => {
       const q = getQualitySetting();
+      const au = this.hooks.audio;
+      const qn = { auto: t('qAuto'), low: t('qLow'), medium: t('qMedium'), high: t('qHigh') };
       body.innerHTML = `
-        <div class="setting"><span>Graphics quality<br><small>Auto picks based on your device. Applies on reload.</small></span>
-          <select id="set-q">${['auto', 'low', 'medium', 'high'].map((v) => `<option value="${v}" ${v === q ? 'selected' : ''}>${v[0].toUpperCase() + v.slice(1)}</option>`).join('')}</select></div>
-        <div class="setting"><span>Show FPS</span><input type="checkbox" id="set-fps" ${$('fps').hidden ? '' : 'checked'}></div>
-        <div class="setting"><span>Controls</span><span style="text-align:right;font-size:13px">W/S or ↑/↓: throttle · A/D or ←/→: steer<br>Drag: orbit camera · Wheel/pinch: zoom<br>E / Space: fish or dock · C: cargo · M: map<br>Touch: left thumb = joystick, right = camera</span></div>
-        <div class="setting"><span>Progress autosaves in this browser.</span></div>`;
+        <div class="setting"><span>🌐 ${t('language')}</span>
+          <select id="set-lang"><option value="en" ${lang === 'en' ? 'selected' : ''}>English</option><option value="es" ${lang === 'es' ? 'selected' : ''}>Español</option></select></div>
+        <div class="setting"><span>🔊 ${t('sound')}</span><span><input type="range" class="vol" id="set-vol" min="0" max="1" step="0.05" value="${au.volume}"> <input type="checkbox" id="set-snd" ${au.muted ? '' : 'checked'}></span></div>
+        <div class="setting"><span>${t('quality')}<br><small>${t('qualityNote')}</small></span>
+          <select id="set-q">${['auto', 'low', 'medium', 'high'].map((v) => `<option value="${v}" ${v === q ? 'selected' : ''}>${qn[v]}</option>`).join('')}</select></div>
+        <div class="setting"><span>${t('showFps')}</span><input type="checkbox" id="set-fps" ${$('fps').hidden ? '' : 'checked'}></div>
+        <div class="setting"><span>${t('controls')}</span><span style="text-align:right;font-size:13px">${t('controlsTxt')}</span></div>
+        <div class="setting"><span>${t('autosave')}</span></div>`;
+      body.querySelector('#set-lang').onchange = (ev) => setLang(ev.target.value);
+      body.querySelector('#set-vol').oninput = (ev) => au.setVolume(+ev.target.value);
+      body.querySelector('#set-snd').onchange = (ev) => au.setMuted(!ev.target.checked);
       body.querySelector('#set-q').onchange = (ev) => { setQualitySetting(ev.target.value); this.hooks.onSave(); location.reload(); };
       body.querySelector('#set-fps').onchange = (ev) => { $('fps').hidden = !ev.target.checked; };
       const s = document.createElement('div');
       s.className = 'setting';
-      s.innerHTML = '<span>Start a new voyage (erases your save)</span>';
-      s.appendChild(this.btn('Reset game', () => { if (confirm('Erase your save and start over?')) this.hooks.onReset(); }, 'copper'));
+      s.innerHTML = `<span>${t('resetTxt')}</span>`;
+      s.appendChild(this.btn(t('resetBtn'), () => { if (confirm(t('resetConfirm'))) this.hooks.onReset(); }, 'copper'));
       body.appendChild(s);
-    });
+    }, () => this.openSettings());
   }
 
-  intro() {
-    this.openPanel('intro', '<h2>🦆 Brass &amp; Bait</h2><p>Captain\'s log, day one.</p>', null, (body) => {
-      body.innerHTML = `
-        <p>You inherited a wheezy paddle-tug with googly eyes, 250 coins and a bent fishing rod. The Brass Ocean awaits.</p>
-        <p>🎣 Park inside a <b>white circle</b> to fish. Gold rings hold specials (eels, crabs, narwhals, whales) that need better gear.</p>
-        <p>💰 Fish and goods sell <b>cheap at home and dear far away</b>. Buy low, sail far, sell high.</p>
-        <p>🏭 Buy <b>port buildings</b>: dry docks for free repairs, counting houses for income, and factories that make goods.</p>
-        <p>🌙 Night changes which fish bite. Lanterns let you see spots in the dark. 🌀 Every zone has its own weird weather.</p>
-        <p style="font-size:13px;opacity:.8">Desktop: W A S D to steer, drag to look, E to interact. Touch: left thumb steers, right thumb looks.</p>`;
-      const d = document.createElement('div');
-      d.style.textAlign = 'center';
-      d.appendChild(this.btn('Cast off! ⚓', () => this.closePanel(), 'big'));
-      body.appendChild(d);
-    });
+  // --------------------------------------------------------------- title / pause menu
+  showMenu(open, hasSave) {
+    $('menu').hidden = !open;
+    document.body.classList.toggle('menu-open', open);
+    if (!open) return;
+    $('m-continue').textContent = t(hasSave ? 'menuContinue' : 'menuStart');
+    document.querySelectorAll('.lang-switch button').forEach((b) => b.classList.toggle('on', b.dataset.lang === lang));
   }
 
   // --------------------------------------------------------------- minigame
   startMinigame(species, diff, gear, onDone) {
     const isSalvage = species === 16;
-    const name = isSalvage ? 'Floating salvage' : SPECIES[species].name;
     const hits = isSalvage ? 1 : 1 + (diff > 0.5 ? 1 : 0) + (diff > 0.72 ? 1 : 0);
     this.mg = {
       t: 0, pos: 0, dir: 1, speed: 0.6 + diff * 1.5, width: Math.max(0.09, Math.min(0.42, 0.32 - diff * 0.22 + gear * 0.03)),
       center: 0.3 + Math.random() * 0.4, hits, got: 0, lives: gear >= 4 ? 2 : 1, onDone, timeout: 8, cool: 0,
     };
-    $('mg-title').textContent = isSalvage ? '📦 Hook the crate!' : `${diff > 0.6 ? '😱' : '🎣'} Something ${diff > 0.6 ? 'BIG' : ''} bites… ${diff > 0.6 ? name + '!' : ''}`;
+    $('mg-title').textContent = isSalvage ? t('mgCrate') : diff > 0.6 ? `😱 ${t('mgBig', { n: L.species(species) })}` : `🎣 ${t('mgBites')}`;
     $('mg-pips').innerHTML = Array.from({ length: hits }, () => '<i></i>').join('');
     this._mgLayout();
     $('minigame').hidden = false;
@@ -495,6 +630,7 @@ export class UI {
     const inZone = Math.abs(m.pos - m.center) <= m.width / 2;
     bar.classList.remove('flash-good', 'flash-bad');
     void bar.offsetWidth;
+    this.hooks.onReel && this.hooks.onReel(inZone);
     if (inZone) {
       m.got++;
       bar.classList.add('flash-good');
@@ -514,6 +650,5 @@ export class UI {
     setTimeout(() => { $('minigame').hidden = true; }, ok ? 250 : 400);
     m.onDone(ok);
   }
-  missQuip() { return FUNNY_MISSES[(Math.random() * FUNNY_MISSES.length) | 0]; }
 }
 export { hex };

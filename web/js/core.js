@@ -1,5 +1,5 @@
 // Loads the Rust/WASM simulation core and exposes zero-copy typed-array views.
-import { N_BIOMES, N_CITIES, N_GOODS, N_SPECIES, N_BLD, SPOT_STRIDE, CITY_STRIDE } from './data.js';
+import { N_BIOMES, N_CITIES, N_GOODS, N_SPECIES, N_BLD, SPOT_STRIDE, CITY_STRIDE, MISSION_STRIDE, MAX_ACTIVE, OFFERS } from './data.js';
 
 const SAVE_KEY = 'brassbait.save.v1';
 
@@ -39,6 +39,7 @@ export async function loadCore(url) {
       this.owned = new Uint8Array(b, e.owned_ptr(), N_CITIES * N_BLD);
       this.warehouse = new Float32Array(b, e.warehouse_ptr(), N_CITIES * N_GOODS);
       this.events = new Float32Array(b, e.events_ptr(), 48 * 3);
+      this.missions = new Float32Array(b, e.missions_ptr(), (MAX_ACTIVE + N_CITIES * OFFERS) * MISSION_STRIDE);
     },
     spotCount: e.spot_count(),
     money: () => e.money(),

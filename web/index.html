@@ -22,44 +22,82 @@
   <div class="loading-card">
     <div class="gear-spin">⚙️</div>
     <h1>Brass &amp; Bait</h1>
-    <p id="loading-text">Stoking the boilers…</p>
+    <p id="loading-text" data-i18n="loading">Stoking the boilers…</p>
   </div>
 </div>
 
 <div id="hud" hidden>
   <div class="hud-tl plate">
     <div class="money"><span class="coin"></span><span id="money">0</span></div>
-    <div class="gauge-row"><span class="lbl">Hull</span><div class="bar"><i id="hull-bar"></i></div><span id="hull-txt">100</span></div>
+    <div class="gauge-row"><span class="lbl" data-i18n="hull">Hull</span><div class="bar"><i id="hull-bar"></i></div><span id="hull-txt">100</span></div>
     <div class="clock"><span id="clock-icon">☀️</span> <span id="clock">Day 1 · 07:00</span></div>
   </div>
 
   <div class="hud-tc">
     <div class="zone plate" id="zone"><span id="zone-name">Coral Coast</span><span id="weather" class="weather"></span></div>
+    <div id="tracker" class="plate" hidden></div>
+    <div id="tut" class="plate" hidden>
+      <div class="tut-head"><span id="tut-step"></span><button id="tut-skip" data-i18n="tutSkip">Skip tutorial</button></div>
+      <div id="tut-text"></div>
+      <button id="tut-next" class="brass-btn" hidden data-i18n="tutNext">Got it</button>
+    </div>
     <div id="toasts"></div>
   </div>
 
   <div class="hud-tr">
-    <canvas id="minimap" width="160" height="160" title="World map (M)"></canvas>
+    <canvas id="minimap" width="160" height="160" data-i18n-title="titleMap"></canvas>
     <div class="hud-btns">
-      <button class="icon-btn" id="btn-map" title="Map (M)">🗺️</button>
-      <button class="icon-btn" id="btn-settings" title="Settings">⚙️</button>
-      <button class="icon-btn" id="btn-full" title="Fullscreen">⛶</button>
+      <button class="icon-btn" id="btn-menu" data-i18n-title="titleMenu">☰</button>
+      <button class="icon-btn" id="btn-map" data-i18n-title="titleMap">🗺️</button>
+      <button class="icon-btn" id="btn-settings" data-i18n-title="titleSettings">⚙️</button>
+      <button class="icon-btn" id="btn-full" data-i18n-title="titleFull">⛶</button>
     </div>
   </div>
 
-  <div class="hud-bl plate" id="cargo-btn" role="button" tabindex="0" title="Cargo hold (C)">
-    <div class="cargo-top"><span>📦 Hold</span><span id="cargo-txt">0 / 6 t</span></div>
+  <div class="hud-bl plate" id="cargo-btn" role="button" tabindex="0" data-i18n-title="titleCargo">
+    <div class="cargo-top"><span data-i18n="hold">📦 Hold</span><span id="cargo-txt">0 / 6 t</span></div>
     <div class="cargo-bar"><i id="cargo-goods"></i><i id="cargo-fish"></i></div>
     <div class="speed"><span id="speed-txt">0 kn</span><span id="telegraph">STOP</span></div>
   </div>
 
+  <!-- Engine order telegraph: click/tap a notch, or W/S to step it. The boat holds the order. -->
+  <div id="tele" class="plate">
+    <div id="tele-dial"><i id="tele-needle"></i></div>
+    <button data-n="4" data-i18n="tShortFull">Full</button>
+    <button data-n="3">¾</button>
+    <button data-n="2">½</button>
+    <button data-n="1">¼</button>
+    <button data-n="0" class="stop" data-i18n="tShortStop">Stop</button>
+    <button data-n="-1" class="astern" data-i18n="tShortAstern">Astern</button>
+  </div>
+
   <div class="hud-br">
     <div id="hint"></div>
-    <button id="action-btn" hidden>🎣<span>Cast!</span></button>
+    <div class="br-btns">
+      <button id="fire-btn" data-i18n-title="titleFire">💥<span data-i18n="fire">Fire!</span></button>
+      <button id="action-btn" hidden>🎣<span>Cast!</span></button>
+    </div>
   </div>
 
   <div id="joy-zone"><div id="joy-base"><div id="joy-knob"></div></div></div>
   <div id="fps" hidden></div>
+</div>
+
+<!-- Title / pause menu -->
+<div id="menu" class="overlay" hidden>
+  <div class="menu-card">
+    <div class="menu-gears"><span>⚙️</span><span>⚙️</span></div>
+    <h1>Brass &amp; Bait</h1>
+    <p class="menu-tag" data-i18n="menuTag"></p>
+    <div class="menu-btns">
+      <button class="brass-btn big" id="m-continue"></button>
+      <button class="brass-btn" id="m-tutorial" data-i18n="menuTutorial"></button>
+      <button class="brass-btn" id="m-settings" data-i18n="menuSettings"></button>
+      <div class="lang-switch"><button data-lang="en">🇬🇧 English</button><button data-lang="es">🇪🇸 Español</button></div>
+      <button class="brass-btn copper" id="m-new" data-i18n="menuNew"></button>
+    </div>
+    <p class="menu-foot" data-i18n="menuFoot"></p>
+  </div>
 </div>
 
 <!-- Fishing minigame -->
@@ -68,7 +106,7 @@
     <div class="mg-title" id="mg-title">Something bites!</div>
     <div class="mg-bar" id="mg-bar"><div class="mg-zone" id="mg-zone"></div><div class="mg-needle" id="mg-needle"></div></div>
     <div class="mg-pips" id="mg-pips"></div>
-    <button class="brass-btn big" id="mg-btn">REEL! <small>(Space / tap)</small></button>
+    <button class="brass-btn big" id="mg-btn"><span data-i18n="reel">REEL!</span> <small data-i18n="reelHint">(Space / tap)</small></button>
   </div>
 </div>
 

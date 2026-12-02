@@ -202,3 +202,6 @@ pub const EV_NIGHT: f32 = 8.0;
 pub const EV_DAWN: f32 = 9.0;
 pub const EV_EDGE: f32 = 10.0;
 pub const EV_INCOME: f32 = 11.0;
+pub const EV_MISSION_FAIL: f32 = 12.0;
+pub const EV_FOE_ATTACK: f32 = 13.0;
+pub const EV_FOE_PUSHED: f32 = 14.0;

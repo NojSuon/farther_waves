@@ -23,7 +23,31 @@ pub const DAY_LEN: f32 = 300.0;
 pub const FISH_RADIUS: f32 = 18.0;
 pub const DOCK_RADIUS: f32 = 36.0;
 const SAVE_MAGIC: u32 = 0x4252_4153; // "BRAS"
-const SAVE_VERSION: u32 = 1;
+const SAVE_VERSION: u32 = 2;
+pub const MAX_ACTIVE: usize = 3;
+pub const OFFERS: usize = 3;
+pub const MISSION_STRIDE: usize = 9;
+
+/// A contract posted by a port NPC.
+/// kind 0: deliver `qty` crates of good `item` to `dest`.
+/// kind 1: deliver `qty` tons of fish species `item` to `dest`.
+#[derive(Clone, Copy)]
+struct Mission {
+    kind: u8,
+    item: u8,
+    qty: f32,
+    dest: u8,
+    origin: u8,
+    reward: f32,
+    deadline: u32,
+    npc: u8,
+    state: u8, // 0 empty, 1 offered, 2 active
+}
+impl Mission {
+    const fn zero() -> Self {
+        Mission { kind: 0, item: 0, qty: 0.0, dest: 0, origin: 0, reward: 0.0, deadline: 0, npc: 0, state: 0 }
+    }
+}
 
 // ---------------------------------------------------------------------------
 #[derive(Clone, Copy)]
@@ -80,6 +104,9 @@ struct Game {
     income_acc: f32,
     ports: [Port; N_CITIES],
     reward: (f32, f32, f32), // kind (0 coins,1 goods), idx, amount
+    offers: [[Mission; OFFERS]; N_CITIES],
+    active: [Mission; MAX_ACTIVE],
+    renown: u32,
     last_catch: (f32, f32),
 }
 
@@ -123,6 +150,9 @@ impl Game {
             ports: [Port::zero(); N_CITIES],
             reward: (0.0, 0.0, 0.0),
             last_catch: (-1.0, 0.0),
+            offers: [[Mission::zero(); OFFERS]; N_CITIES],
+            active: [Mission::zero(); MAX_ACTIVE],
+            renown: 0,
         }
     }
 }
@@ -135,6 +165,89 @@ static mut WEATHER_OUT: [f32; N_BIOMES * 3] = [0.0; N_BIOMES * 3];
 static mut EVENTS: [f32; MAX_EVENTS * 3] = [0.0; MAX_EVENTS * 3];
 static mut N_EVENTS: usize = 0;
 static mut SAVE_BUF: [u8; 16384] = [0; 16384];
+/// actives first (MAX_ACTIVE), then offers [city][k]
+static mut MISSIONS_OUT: [f32; (MAX_ACTIVE + N_CITIES * OFFERS) * MISSION_STRIDE] = [0.0; (MAX_ACTIVE + N_CITIES * OFFERS) * MISSION_STRIDE];
+
+// ---------------------------------------------------------------------------
+// Contracts
+fn gen_offer(gm: &mut Game, c: usize) -> Mission {
+    let cap = HOLD_CAP[gm.upg[1] as usize];
+    let rmult = 1.0 + gm.renown.min(40) as f32 * 0.04;
+    let npc = (gm.rng.next() % 4) as u8;
+    if gm.rng.chance(0.6) {
+        // goods delivery: either "bring it to me" or "take it to my cousin over there"
+        let dest = if gm.rng.chance(0.5) {
+            c
+        } else {
+            let mut d = (gm.rng.next() as usize) % N_CITIES;
+            if d == c {
+                d = (d + 1 + (gm.rng.next() as usize) % (N_CITIES - 1)) % N_CITIES;
+            }
+            d
+        };
+        let mut good = (gm.rng.next() as usize) % N_GOODS;
+        while GOOD_PRODUCER[good] == dest {
+            good = (good + 1) % N_GOODS;
+        }
+        let w = GOOD_WEIGHT[good];
+        let maxq = ((cap * 0.8 / w).floor() as u32).clamp(2, 14);
+        let qty = 2 + gm.rng.next() % (maxq - 1);
+        let haul = dist(gm.ports[GOOD_PRODUCER[good]].center, gm.ports[dest].center) + dist(gm.ports[c].center, gm.ports[dest].center);
+        let reward = qty as f32 * GOOD_BASE[good] * gm.factor[dest][good] * 1.25 * rmult + 40.0 + haul * 0.05;
+        Mission {
+            kind: 0,
+            item: good as u8,
+            qty: qty as f32,
+            dest: dest as u8,
+            origin: c as u8,
+            reward: (reward / 5.0).round() * 5.0,
+            deadline: gm.day + 2 + (haul / 900.0).ceil() as u32,
+            npc,
+            state: 1,
+        }
+    } else {
+        // fish order, delivered to this port
+        let mut s = (gm.rng.next() as usize) % 9; // common species 0..8
+        let mut special = false;
+        if gm.rng.chance(0.3) {
+            let sp = 10 + (gm.rng.next() as usize) % 5;
+            if SPECIES[sp].gear <= gm.upg[4] + 1 && SPECIES[sp].tmin <= cap * 0.9 {
+                s = sp;
+                special = true;
+            }
+        }
+        let qty = if special {
+            ((SPECIES[s].tmin * gm.rng.range(1.0, 1.4) * 2.0).round() / 2.0).min(cap * 0.9).max(0.5)
+        } else {
+            ((gm.rng.range(0.5, (cap * 0.4).clamp(0.6, 3.0)) * 2.0).round() / 2.0).max(0.5)
+        };
+        let reward = qty * SPECIES[s].price * 1.7 * rmult + 60.0 + if special { 120.0 } else { 0.0 };
+        Mission {
+            kind: 1,
+            item: s as u8,
+            qty,
+            dest: c as u8,
+            origin: c as u8,
+            reward: (reward / 5.0).round() * 5.0,
+            deadline: gm.day + 3 + if special { 2 } else { 0 },
+            npc,
+            state: 1,
+        }
+    }
+}
+
+fn refresh_offers(gm: &mut Game) {
+    for c in 0..N_CITIES {
+        for k in 0..OFFERS {
+            let m = gen_offer(gm, c);
+            gm.offers[c][k] = m;
+        }
+    }
+}
+
+fn fish_tons(gm: &Game, s: usize) -> f32 {
+    gm.cargo_fish[s].iter().sum()
+}
 
 #[inline]
 fn g() -> &'static mut Game {
@@ -309,6 +422,7 @@ pub extern "C" fn init(seed: u32) {
     *gm = Game::new();
     gm.rng = Rng::new(seed);
     generate(&mut gm.ports);
+    reset_foes();
 
     // distance-based price factors
     for c in 0..N_CITIES {
@@ -356,6 +470,7 @@ pub extern "C" fn init(seed: u32) {
     gm.heading = p.dir.1.atan2(p.dir.0);
     gm.hull = HULL_HP[0];
     gm.was_night = is_night(gm.time);
+    refresh_offers(gm);
 
     // static city table for JS
     let co = unsafe { &mut *core::ptr::addr_of_mut!(CITIES_OUT) };
@@ -389,6 +504,15 @@ pub extern "C" fn tick(dt: f32, throttle: f32, turn: f32) {
         gm.day += 1;
         push_event(EV_NEW_DAY, gm.day as f32, gm.income_acc);
         gm.income_acc = 0.0;
+        // contracts: expire overdue ones, post fresh offers
+        for i in 0..MAX_ACTIVE {
+            let m = gm.active[i];
+            if m.state == 2 && gm.day > m.deadline {
+                push_event(EV_MISSION_FAIL, m.npc as f32 + m.origin as f32 * 4.0, i as f32);
+                gm.active[i] = Mission::zero();
+            }
+        }
+        refresh_offers(gm);
     }
     let night = is_night(gm.time);
     if night != gm.was_night {
@@ -446,6 +570,9 @@ pub extern "C" fn tick(dt: f32, throttle: f32, turn: f32) {
     gm.speed += step;
     if throttle == 0.0 {
         gm.speed *= 1.0 - dt * 0.6; // water drag
+        if gm.speed.abs() < 0.25 {
+            gm.speed = 0.0; // "STOP" means stop: no endless creeping
+        }
     }
 
     let mut turn = turn.clamp(-1.0, 1.0);
@@ -509,6 +636,9 @@ pub extern "C" fn tick(dt: f32, throttle: f32, turn: f32) {
         }
     }
 
+    // sharks & pirates
+    update_foes(gm, dt, night);
+
     // sinking -> towed home by the Pelican Salvage Co.
     let hmax = HULL_HP[gm.upg[2] as usize];
     if gm.hull <= 0.0 {
@@ -531,6 +661,7 @@ pub extern "C" fn tick(dt: f32, throttle: f32, turn: f32) {
         gm.hull = hmax * 0.5;
         gm.pending = -1;
         push_event(EV_SANK, c as f32, fee as f32);
+        reset_foes();
     }
     gm.hull = gm.hull.min(hmax);
 
@@ -630,6 +761,31 @@ fn write_outputs(_dt: f32) {
         st[27 + i] = gm.upg[i] as f32;
     }
     st[32] = gm.clock;
+    st[33] = gm.renown as f32;
+    st[34] = unsafe { CANNON_T };
+    write_foes();
+
+    let mo = unsafe { &mut *core::ptr::addr_of_mut!(MISSIONS_OUT) };
+    let put = |mo: &mut [f32], slot: usize, m: &Mission| {
+        let o = slot * MISSION_STRIDE;
+        mo[o] = m.kind as f32;
+        mo[o + 1] = m.item as f32;
+        mo[o + 2] = m.qty;
+        mo[o + 3] = m.dest as f32;
+        mo[o + 4] = m.origin as f32;
+        mo[o + 5] = m.reward;
+        mo[o + 6] = m.deadline as f32;
+        mo[o + 7] = m.npc as f32;
+        mo[o + 8] = m.state as f32;
+    };
+    for i in 0..MAX_ACTIVE {
+        put(mo, i, &gm.active[i]);
+    }
+    for c in 0..N_CITIES {
+        for k in 0..OFFERS {
+            put(mo, MAX_ACTIVE + c * OFFERS + k, &gm.offers[c][k]);
+        }
+    }
 
     let so = unsafe { &mut *core::ptr::addr_of_mut!(SPOTS_OUT) };
     for i in 0..gm.n_spots {
@@ -878,6 +1034,77 @@ pub extern "C" fn dump_fish(species: u32) {
         for v in gm.cargo_fish[species as usize].iter_mut() {
             *v = 0.0;
         }
+    }
+    write_outputs(0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Exports: contracts
+#[no_mangle]
+pub extern "C" fn missions_ptr() -> *const f32 {
+    core::ptr::addr_of!(MISSIONS_OUT) as *const f32
+}
+/// accept offer k at city c. returns active slot, or -1 no free slot, -3 gone, -4 not docked
+#[no_mangle]
+pub extern "C" fn accept_mission(c: u32, k: u32) -> i32 {
+    let gm = g();
+    let (c, k) = (c as usize, k as usize);
+    if c >= N_CITIES || k >= OFFERS || docked(gm) != c as i32 {
+        return -4;
+    }
+    if gm.offers[c][k].state != 1 {
+        return -3;
+    }
+    let Some(slot) = (0..MAX_ACTIVE).find(|&i| gm.active[i].state == 0) else {
+        return -1;
+    };
+    let mut m = gm.offers[c][k];
+    m.state = 2;
+    gm.active[slot] = m;
+    gm.offers[c][k].state = 0;
+    write_outputs(0.0);
+    slot as i32
+}
+/// hand over the cargo. returns reward, or -2 not enough cargo, -4 not docked at destination, -1 invalid
+#[no_mangle]
+pub extern "C" fn deliver_mission(slot: u32) -> f32 {
+    let gm = g();
+    let slot = slot as usize;
+    if slot >= MAX_ACTIVE || gm.active[slot].state != 2 {
+        return -1.0;
+    }
+    let m = gm.active[slot];
+    if docked(gm) != m.dest as i32 {
+        return -4.0;
+    }
+    if m.kind == 0 {
+        if gm.cargo_goods[m.item as usize] + 1e-4 < m.qty {
+            return -2.0;
+        }
+        gm.cargo_goods[m.item as usize] -= m.qty;
+    } else {
+        let s = m.item as usize;
+        if fish_tons(gm, s) + 1e-3 < m.qty {
+            return -2.0;
+        }
+        let mut need = m.qty;
+        for b in 0..N_BIOMES {
+            let take = gm.cargo_fish[s][b].min(need);
+            gm.cargo_fish[s][b] -= take;
+            need -= take;
+        }
+    }
+    gm.money += m.reward as f64;
+    gm.renown += 1;
+    gm.active[slot] = Mission::zero();
+    write_outputs(0.0);
+    m.reward
+}
+#[no_mangle]
+pub extern "C" fn abandon_mission(slot: u32) {
+    let gm = g();
+    if (slot as usize) < MAX_ACTIVE {
+        gm.active[slot as usize] = Mission::zero();
     }
     write_outputs(0.0);
 }
@@ -1245,6 +1472,19 @@ pub extern "C" fn save() -> u32 {
             w.u32(gm.owned[c][b] as u32);
         }
     }
+    // v2: contracts
+    w.u32(gm.renown);
+    for m in gm.active {
+        w.u32(m.kind as u32);
+        w.u32(m.item as u32);
+        w.f32(m.qty);
+        w.u32(m.dest as u32);
+        w.u32(m.origin as u32);
+        w.f32(m.reward);
+        w.u32(m.deadline);
+        w.u32(m.npc as u32);
+        w.u32(m.state as u32);
+    }
     w.p as u32
 }
 
@@ -1257,7 +1497,14 @@ pub extern "C" fn load(len: u32) -> i32 {
         return 0;
     }
     let mut r = R { b: &buf[..len as usize], p: 0 };
-    if r.u32() != SAVE_MAGIC || r.u32() != SAVE_VERSION {
+    if r.u32() != SAVE_MAGIC {
+        return 0;
+    }
+    let version = r.u32();
+    if version == 0 || version > SAVE_VERSION {
+        return 0;
+    }
+    if version >= 2 && (len as usize) < need + 4 + MAX_ACTIVE * MISSION_STRIDE * 4 {
         return 0;
     }
     let gm = g();
@@ -1290,6 +1537,29 @@ pub extern "C" fn load(len: u32) -> i32 {
             gm.owned[c][b] = (r.u32() != 0) as u8;
         }
     }
+    gm.renown = 0;
+    gm.active = [Mission::zero(); MAX_ACTIVE];
+    if version >= 2 {
+        gm.renown = r.u32();
+        for i in 0..MAX_ACTIVE {
+            let m = Mission {
+                kind: r.u32() as u8,
+                item: r.u32() as u8,
+                qty: r.f32(),
+                dest: (r.u32() as usize).min(N_CITIES - 1) as u8,
+                origin: (r.u32() as usize).min(N_CITIES - 1) as u8,
+                reward: r.f32(),
+                deadline: r.u32(),
+                npc: r.u32() as u8,
+                state: r.u32() as u8,
+            };
+            let valid = (m.kind == 0 && (m.item as usize) < N_GOODS) || (m.kind == 1 && (m.item as usize) < N_SPECIES);
+            if m.state == 2 && valid {
+                gm.active[i] = m;
+            }
+        }
+    }
+    refresh_offers(gm);
     // safety: if saved inside land somehow, return to last port
     if height_at(gm.bx, gm.bz) > -1.2 {
         let p = gm.ports[gm.last_city];
@@ -1302,9 +1572,328 @@ pub extern "C" fn load(len: u32) -> i32 {
     1
 }
 
+
+// ---------------------------------------------------------------------------
+// Foes: sharks and pirates. Not saved (they are transient). Cannons push them away.
+pub const MAX_FOES: usize = 6;
+pub const FOE_STRIDE: usize = 8;
+pub const FOE_SHARK: u8 = 0;
+pub const FOE_PIRATE: u8 = 1;
+const CANNON_RANGE: f32 = 110.0;
+const CANNON_COOLDOWN: f32 = 1.4;
+const SAFE_HARBOUR: f32 = 230.0;
+
+#[derive(Clone, Copy)]
+struct Foe {
+    x: f32,
+    z: f32,
+    h: f32,
+    speed: f32,
+    kind: u8,
+    state: u8, // 0 none, 1 roam, 2 chase, 3 flee
+    timer: f32,
+    hit: f32, // seconds since last cannon hit (for flashes)
+    pvx: f32, // knock-back velocity
+    pvz: f32,
+}
+impl Foe {
+    const fn zero() -> Self {
+        Foe { x: 0.0, z: 0.0, h: 0.0, speed: 0.0, kind: 0, state: 0, timer: 0.0, hit: 99.0, pvx: 0.0, pvz: 0.0 }
+    }
+}
+static mut FOES: [Foe; MAX_FOES] = [Foe::zero(); MAX_FOES];
+static mut FOES_OUT: [f32; MAX_FOES * FOE_STRIDE] = [0.0; MAX_FOES * FOE_STRIDE];
+static mut FOE_SPAWN_T: f32 = 20.0;
+static mut CANNON_T: f32 = 0.0;
+
+fn foes() -> &'static mut [Foe; MAX_FOES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(FOES) }
+}
+fn near_port(gm: &Game, x: f32, z: f32, r: f32) -> bool {
+    gm.ports.iter().any(|p| dist((x, z), p.dock) < r)
+}
+fn reset_foes() {
+    for f in foes().iter_mut() {
+        f.state = 0;
+    }
+    unsafe {
+        FOE_SPAWN_T = 25.0;
+        CANNON_T = 0.0;
+    }
+}
+
+/// shark bite: takes up to half a ton of the first fish in the hold
+fn shark_bite(gm: &mut Game) -> f32 {
+    for s in 0..N_SPECIES {
+        for b in 0..N_BIOMES {
+            if gm.cargo_fish[s][b] > 0.0 {
+                let take = gm.cargo_fish[s][b].min(0.5);
+                gm.cargo_fish[s][b] -= take;
+                return take;
+            }
+        }
+    }
+    0.0
+}
+
+fn update_foes(gm: &mut Game, dt: f32, night: bool) {
+    let fs = foes();
+    let me = (gm.bx, gm.bz);
+    let safe = near_port(gm, gm.bx, gm.bz, SAFE_HARBOUR);
+    let spawn_now = unsafe {
+        CANNON_T = (CANNON_T - dt).max(0.0);
+        FOE_SPAWN_T -= dt;
+        FOE_SPAWN_T <= 0.0
+    };
+    // --- spawn
+    if spawn_now {
+        let next = gm.rng.range(14.0, 30.0) * if night { 0.6 } else { 1.0 };
+        unsafe { FOE_SPAWN_T = next };
+        let alive = fs.iter().filter(|f| f.state != 0).count();
+        let cap = if gm.day < 2 { 2 } else if night { 4 } else { 3 };
+        if alive < cap && !safe {
+            if let Some(slot) = fs.iter().position(|f| f.state == 0) {
+                let a = gm.rng.range(0.0, core::f32::consts::TAU);
+                let r = gm.rng.range(150.0, 220.0);
+                let (x, z) = (gm.bx + a.cos() * r, gm.bz + a.sin() * r);
+                let b = biome_at(x, z);
+                let pirate_odds = if night { 0.5 } else { 0.25 } * if gm.day < 1 { 0.3 } else { 1.0 };
+                // sharks avoid the polar ice; pirates sail everywhere
+                let kind = if b == 0 || gm.rng.chance(pirate_odds) { FOE_PIRATE } else { FOE_SHARK };
+                if height_at(x, z) < -3.0 && x.abs() < LIMIT && z.abs() < LIMIT && !near_port(gm, x, z, SAFE_HARBOUR) {
+                    let h = gm.rng.range(0.0, 6.28);
+                    let timer = gm.rng.range(2.0, 5.0);
+                    fs[slot] = Foe { x, z, h, speed: 0.0, kind, state: 1, timer, hit: 99.0, pvx: 0.0, pvz: 0.0 };
+                }
+            }
+        }
+    }
+    // --- move
+    for f in fs.iter_mut() {
+        if f.state == 0 {
+            continue;
+        }
+        f.hit += dt;
+        f.timer -= dt;
+        let d = dist((f.x, f.z), me);
+        let (aggro, chase_v, roam_v) = if f.kind == FOE_SHARK { (75.0, 17.0, 6.0) } else { (150.0, 19.0 + gm.day.min(10) as f32 * 0.4, 7.0) };
+        let want: f32;
+        let mut v = roam_v;
+        match f.state {
+            1 => {
+                if f.timer <= 0.0 {
+                    f.h = wrap_angle(f.h + gm.rng.range(-1.2, 1.2));
+                    f.timer = gm.rng.range(2.0, 5.0);
+                }
+                want = f.h;
+                if d < aggro && !safe {
+                    f.state = 2;
+                }
+            }
+            2 => {
+                want = (gm.bz - f.z).atan2(gm.bx - f.x);
+                v = chase_v;
+                if safe || d > aggro * 2.2 {
+                    f.state = 1;
+                }
+                let reach = if f.kind == FOE_SHARK { 6.0 } else { 9.0 };
+                if d < reach {
+                    if f.kind == FOE_SHARK {
+                        gm.hull -= 6.0;
+                        let stolen = shark_bite(gm);
+                        push_event(EV_FOE_ATTACK, FOE_SHARK as f32, stolen);
+                    } else {
+                        gm.hull -= 10.0;
+                        let loot = (gm.money * 0.08).clamp(0.0, 150.0);
+                        gm.money -= loot;
+                        push_event(EV_FOE_ATTACK, FOE_PIRATE as f32, loot as f32);
+                    }
+                    f.state = 3;
+                    f.timer = 12.0;
+                }
+            }
+            _ => {
+                want = (f.z - gm.bz).atan2(f.x - gm.bx);
+                v = chase_v * 0.9;
+                if f.timer <= 0.0 {
+                    f.state = 1;
+                    f.timer = 3.0;
+                }
+            }
+        }
+        // steer, move, knock-back
+        let diff = wrap_angle(want - f.h);
+        f.h = wrap_angle(f.h + diff.clamp(-2.0 * dt, 2.0 * dt));
+        f.speed += (v - f.speed) * (dt * 1.5).min(1.0);
+        let nx = f.x + f.h.cos() * f.speed * dt + f.pvx * dt;
+        let nz = f.z + f.h.sin() * f.speed * dt + f.pvz * dt;
+        let k = (1.0 - dt * 1.8).max(0.0);
+        f.pvx *= k;
+        f.pvz *= k;
+        if height_at(nx, nz) < -1.5 {
+            f.x = nx;
+            f.z = nz;
+        } else {
+            f.h = wrap_angle(f.h + 2.0);
+            f.pvx = 0.0;
+            f.pvz = 0.0;
+            if f.state == 1 {
+                f.timer = 2.0;
+            }
+        }
+        if d > 520.0 || (f.state == 3 && d > 260.0) || f.x.abs() > LIMIT || f.z.abs() > LIMIT {
+            f.state = 0;
+        }
+    }
+}
+
+fn write_foes() {
+    let fs = foes();
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(FOES_OUT) };
+    for (i, f) in fs.iter().enumerate() {
+        let o = i * FOE_STRIDE;
+        out[o] = f.x;
+        out[o + 1] = f.z;
+        out[o + 2] = f.h;
+        out[o + 3] = f.kind as f32;
+        out[o + 4] = f.state as f32;
+        out[o + 5] = f.hit;
+        out[o + 6] = f.speed;
+        out[o + 7] = 0.0;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn foes_ptr() -> *const f32 {
+    core::ptr::addr_of!(FOES_OUT) as *const f32
+}
+#[no_mangle]
+pub extern "C" fn max_foes() -> u32 {
+    MAX_FOES as u32
+}
+/// debug/testing: spawn a foe of `kind` at a distance in front of the boat, already chasing
+#[no_mangle]
+pub extern "C" fn debug_spawn_foe(kind: u32, distance: f32) -> i32 {
+    let gm = g();
+    let fs = foes();
+    let Some(slot) = fs.iter().position(|f| f.state == 0) else {
+        return -1;
+    };
+    let (x, z) = (gm.bx + gm.heading.cos() * distance, gm.bz + gm.heading.sin() * distance);
+    let h = wrap_angle(gm.heading + core::f32::consts::PI);
+    fs[slot] = Foe { x, z, h, speed: 0.0, kind: kind.min(1) as u8, state: 2, timer: 5.0, hit: 99.0, pvx: 0.0, pvz: 0.0 };
+    write_foes();
+    slot as i32
+}
+/// seconds until the cannon is ready again
+#[no_mangle]
+pub extern "C" fn cannon_cooldown() -> f32 {
+    unsafe { CANNON_T }
+}
+/// Fire the cannon. Auto-aims at the closest foe in range, preferring ones near `aim`
+/// (a world-space angle, e.g. the camera yaw). Returns the foe index hit, -1 on a miss
+/// (nothing in range), -2 while reloading. The hit foe is shoved away and flees.
+#[no_mangle]
+pub extern "C" fn fire_cannon(aim: f32) -> i32 {
+    if unsafe { CANNON_T } > 0.0 {
+        return -2;
+    }
+    unsafe { CANNON_T = CANNON_COOLDOWN };
+    let gm = g();
+    let fs = foes();
+    let mut best = -1i32;
+    let mut best_score = f32::MAX;
+    for (i, f) in fs.iter().enumerate() {
+        if f.state == 0 {
+            continue;
+        }
+        let d = dist((f.x, f.z), (gm.bx, gm.bz));
+        if d > CANNON_RANGE {
+            continue;
+        }
+        let ang = (f.z - gm.bz).atan2(f.x - gm.bx);
+        let off = wrap_angle(ang - aim).abs();
+        let score = d * (1.0 + off); // close and in front of the camera wins
+        if score < best_score {
+            best_score = score;
+            best = i as i32;
+        }
+    }
+    if best >= 0 {
+        let f = &mut fs[best as usize];
+        let d = dist((f.x, f.z), (gm.bx, gm.bz)).max(1.0);
+        let push = 38.0 + gm.upg[4] as f32 * 4.0;
+        f.pvx = (f.x - gm.bx) / d * push;
+        f.pvz = (f.z - gm.bz) / d * push;
+        f.state = 3;
+        f.timer = if f.kind == FOE_SHARK { 10.0 } else { 14.0 };
+        f.hit = 0.0;
+        f.speed *= 0.3;
+        push_event(EV_FOE_PUSHED, f.kind as f32, best as f32);
+    }
+    write_foes();
+    best
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foes_chase_bite_and_get_pushed() {
+        init(9);
+        // put the boat in open water far from any port
+        let (mut x, mut z) = (0.0f32, 0.0f32);
+        'find: for i in 0..60 {
+            for j in 0..60 {
+                let (cx, cz) = (-1400.0 + i as f32 * 47.0, -1400.0 + j as f32 * 47.0);
+                if height_at(cx, cz) < -6.0 && !near_port(g(), cx, cz, 400.0) {
+                    let ok = (0..16).all(|k| {
+                        let a = k as f32 * 0.4;
+                        height_at(cx + a.cos() * 60.0, cz + a.sin() * 60.0) < -3.0
+                    });
+                    if ok {
+                        x = cx;
+                        z = cz;
+                        break 'find;
+                    }
+                }
+            }
+        }
+        g().bx = x;
+        g().bz = z;
+        g().speed = 0.0;
+        g().cargo_fish[0][6] = 2.0;
+        // a shark right next to us, chasing
+        foes()[0] = Foe { x: x + 40.0, z, h: 3.14, speed: 0.0, kind: FOE_SHARK, state: 2, timer: 5.0, hit: 99.0, pvx: 0.0, pvz: 0.0 };
+        let hull0 = g().hull;
+        let mut bitten = false;
+        for _ in 0..400 {
+            tick(0.05, 0.0, 0.0);
+            if foes()[0].state == 3 {
+                bitten = true;
+                break;
+            }
+        }
+        assert!(bitten, "shark never reached the boat");
+        assert!(g().hull < hull0);
+        assert!(g().cargo_fish[0][6] < 2.0, "shark should steal fish");
+        // cannon: reload, then shove a fresh pirate away
+        unsafe { CANNON_T = 0.0 };
+        foes()[1] = Foe { x: x - 50.0, z, h: 0.0, speed: 10.0, kind: FOE_PIRATE, state: 2, timer: 5.0, hit: 99.0, pvx: 0.0, pvz: 0.0 };
+        foes()[0].state = 0;
+        assert_eq!(fire_cannon(3.14), 1);
+        assert_eq!(fire_cannon(3.14), -2, "reloading");
+        assert_eq!(foes()[1].state, 3, "pushed foes flee");
+        let d0 = dist((foes()[1].x, foes()[1].z), (x, z));
+        for _ in 0..20 {
+            tick(0.05, 0.0, 0.0);
+        }
+        assert!(dist((foes()[1].x, foes()[1].z), (x, z)) > d0 + 10.0, "knock-back moves it away");
+        unsafe { CANNON_T = 0.0 };
+        for f in foes().iter_mut() {
+            f.state = 0;
+        }
+        assert_eq!(fire_cannon(0.0), -1, "nothing in range = miss");
+    }
     #[test]
     fn world_and_ports_are_sane() {
         init(42);
@@ -1372,6 +1961,45 @@ mod tests {
         assert_eq!(buy_building(0, 0), 1);
         assert_eq!(repair(0), 0.0);
         assert_eq!(g().hull, HULL_HP[0]);
+    }
+    #[test]
+    fn contracts_accept_deliver_save() {
+        init(5);
+        let p = g().ports[0];
+        g().bx = p.dock.0;
+        g().bz = p.dock.1;
+        g().speed = 0.0;
+        // find a goods offer to this port, or make one
+        let k = (0..OFFERS).find(|&k| g().offers[0][k].kind == 0).unwrap_or(0);
+        g().offers[0][k] = Mission { kind: 0, item: 3, qty: 2.0, dest: 0, origin: 0, reward: 300.0, deadline: 9, npc: 1, state: 1 };
+        let slot = accept_mission(0, k as u32);
+        assert!(slot >= 0);
+        assert_eq!(deliver_mission(slot as u32), -2.0, "no coffee yet");
+        g().cargo_goods[3] = 2.0;
+        let m0 = money();
+        let n = save();
+        assert_eq!(load(n), 1);
+        assert_eq!(g().active[slot as usize].state, 2, "contract survives save/load");
+        assert_eq!(deliver_mission(slot as u32), 300.0);
+        assert_eq!(money(), m0 + 300.0);
+        assert_eq!(g().renown, 1);
+        // fish contract + expiry
+        g().active[0] = Mission { kind: 1, item: 0, qty: 1.0, dest: 0, origin: 0, reward: 100.0, deadline: g().day, npc: 0, state: 2 };
+        g().cargo_fish[0][2] = 0.6;
+        g().cargo_fish[0][6] = 0.6;
+        assert_eq!(deliver_mission(0), 100.0);
+        assert!(fish_tons(g(), 0) < 0.25);
+        g().active[1] = Mission { kind: 0, item: 1, qty: 1.0, dest: 3, origin: 0, reward: 1.0, deadline: g().day, npc: 0, state: 2 };
+        g().time = DAY_LEN - 0.01;
+        g().time = DAY_LEN - 0.01;
+        tick(0.05, 0.0, 0.0);
+        assert_eq!(g().active[1].state, 0, "overdue contract expired");
+        // stop means stop
+        g().speed = 3.0;
+        for _ in 0..200 {
+            tick(0.05, 0.0, 0.0);
+        }
+        assert_eq!(g().speed, 0.0);
     }
     #[test]
     fn ticks_run() {
