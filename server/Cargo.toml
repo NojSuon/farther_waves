@@ -1,0 +1,9 @@
+[package]
+name = "dev_server"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency static file server for the web/ folder (correct wasm MIME type)."
+
+[[bin]]
+name = "dev_server"
+path = "src/main.rs"

@@ -1,0 +1,9 @@
+[package]
+name = "fishing_core"
+version = "0.1.0"
+edition = "2021"
+description = "Simulation core (world gen, boat physics, economy, fishing, weather) compiled to WebAssembly. No dependencies."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"

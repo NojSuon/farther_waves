@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#1b1410">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Brass &amp; Bait</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Rye&family=IM+Fell+English+SC&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js" } }
+</script>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="loading">
+  <div class="loading-card">
+    <div class="gear-spin">⚙️</div>
+    <h1>Brass &amp; Bait</h1>
+    <p id="loading-text">Stoking the boilers…</p>
+  </div>
+</div>
+
+<div id="hud" hidden>
+  <div class="hud-tl plate">
+    <div class="money"><span class="coin"></span><span id="money">0</span></div>
+    <div class="gauge-row"><span class="lbl">Hull</span><div class="bar"><i id="hull-bar"></i></div><span id="hull-txt">100</span></div>
+    <div class="clock"><span id="clock-icon">☀️</span> <span id="clock">Day 1 · 07:00</span></div>
+  </div>
+
+  <div class="hud-tc">
+    <div class="zone plate" id="zone"><span id="zone-name">Coral Coast</span><span id="weather" class="weather"></span></div>
+    <div id="toasts"></div>
+  </div>
+
+  <div class="hud-tr">
+    <canvas id="minimap" width="160" height="160" title="World map (M)"></canvas>
+    <div class="hud-btns">
+      <button class="icon-btn" id="btn-map" title="Map (M)">🗺️</button>
+      <button class="icon-btn" id="btn-settings" title="Settings">⚙️</button>
+      <button class="icon-btn" id="btn-full" title="Fullscreen">⛶</button>
+    </div>
+  </div>
+
+  <div class="hud-bl plate" id="cargo-btn" role="button" tabindex="0" title="Cargo hold (C)">
+    <div class="cargo-top"><span>📦 Hold</span><span id="cargo-txt">0 / 6 t</span></div>
+    <div class="cargo-bar"><i id="cargo-goods"></i><i id="cargo-fish"></i></div>
+    <div class="speed"><span id="speed-txt">0 kn</span><span id="telegraph">STOP</span></div>
+  </div>
+
+  <div class="hud-br">
+    <div id="hint"></div>
+    <button id="action-btn" hidden>🎣<span>Cast!</span></button>
+  </div>
+
+  <div id="joy-zone"><div id="joy-base"><div id="joy-knob"></div></div></div>
+  <div id="fps" hidden></div>
+</div>
+
+<!-- Fishing minigame -->
+<div id="minigame" class="overlay" hidden>
+  <div class="mg-card plate">
+    <div class="mg-title" id="mg-title">Something bites!</div>
+    <div class="mg-bar" id="mg-bar"><div class="mg-zone" id="mg-zone"></div><div class="mg-needle" id="mg-needle"></div></div>
+    <div class="mg-pips" id="mg-pips"></div>
+    <button class="brass-btn big" id="mg-btn">REEL! <small>(Space / tap)</small></button>
+  </div>
+</div>
+
+<!-- Generic modal panel -->
+<div id="panel" class="overlay" hidden>
+  <div class="panel-card plate">
+    <button class="close" id="panel-close" aria-label="Close">✕</button>
+    <div id="panel-head"></div>
+    <div id="panel-tabs" class="tabs"></div>
+    <div id="panel-body"></div>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
