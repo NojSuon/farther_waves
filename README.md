@@ -118,6 +118,16 @@ Built for low-end phones and laptops:
   smoke are animated entirely in vertex shaders from a shared sprite atlas.
 - **One ocean plane** follows the camera; shallows, shore foam and biome water colour come from
   a single baked texture of the Rust height grid; the boat lantern is a shader light pool.
+- **Wave shader** — 4 Gerstner swell trains (the same formula in JS so boats and wildlife ride
+  the waves), two scrolling ripple layers from one 128² baked detail texture, fresnel sky
+  reflection, sun glitter, subsurface glow on crests, shallow-water caustics, storm
+  whitecaps and surf rolling onto beaches. Low preset drops the second ripple layer.
+- **Living world for free** — trees, palms, grass and reeds sway in the vertex shader (a
+  per-vertex `aSway` weight baked into the merged chunk mesh, plus baked AO at plant bases);
+  terrain gets sub-cell detail noise; groves, meadows, flowers, shells, crabs, flamingos,
+  kelp, seals… are baked into the same chunk draw call. Gull flocks are one `InstancedMesh`
+  (wing flap in the vertex shader); dolphins/orcas and jumping fish are a tiny mesh pool.
+- **ACES filmic tone mapping** on every material, sky and ocean included.
 - **Quality presets** (auto-detected, switchable): view distance, ocean resolution, particle
   counts, terrain resolution, vegetation density, AA.
 - **Adaptive resolution** — pixel ratio scales with measured FPS against the display's real

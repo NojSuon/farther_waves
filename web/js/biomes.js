@@ -1,7 +1,11 @@
 // Steampunk-industrial architecture + vegetation for each biome.
 // Everything is appended into GeoBuilders (solid + glow) so a whole town is 2 draw calls.
 import { PALETTE as P, BIOMES } from './data.js';
-import { rng } from './geo.js';
+import { rng, vnoise } from './geo.js';
+
+// ground-height sampler (set by the terrain) so props sit on the detailed surface
+let GH = null;
+export function setGround(fn) { GH = fn; }
 
 const POLAR = 0, TUNDRA = 1, MED = 2, DESERT = 3, JUNGLE = 4, SWAMP = 5;
 
@@ -144,49 +148,295 @@ function derrick(gb, glow, rnd, x, y, z) {
   glow.box(x - 0.25, y + h + 1, z - 0.25, 0.5, 0.5, 0.5, 0xff8040);
 }
 
-/** vegetation/props at a land grid point. returns nothing. */
-export function decorate(gb, glow, biome, x, y, z, slope, density) {
-  const rnd = rng(((x * 73856093) ^ (z * 19349663)) >>> 0);
-  const r = rnd() / density;
-  const jx = x + (rnd() - 0.5) * 8, jz = z + (rnd() - 0.5) * 8;
-  const rockCol = BIOMES[biome].rock;
-  if (slope > 1.4) { if (r < 0.12) rock(gb, rnd, jx, y, jz, rockCol, 1.3); return; }
+// ---------------------------------------------------------------- ground cover & small life
+function tuft(gb, rnd, x, y, z, col, h = 0.9) {
+  // 3 crossed grass blades (3 triangles)
+  const r = ((col >> 16) & 255) / 255, g = ((col >> 8) & 255) / 255, b = (col & 255) / 255;
+  for (let i = 0; i < 3; i++) {
+    const a = rnd() * 6.28, hh = h * (0.6 + rnd() * 0.7), w = 0.22, lean = (rnd() - 0.5) * 0.6;
+    const ca = Math.cos(a) * w, sa = Math.sin(a) * w, j = 0.85 + rnd() * 0.3;
+    gb.tri(x - ca, y - 0.1, z - sa, x + ca, y - 0.1, z + sa, x + lean, y + hh, z + lean * 0.5, r * j, g * j, b * j);
+  }
+}
+function flowers(gb, rnd, x, y, z, cols) {
+  for (let i = 0; i < 3; i++) {
+    const fx = x + (rnd() - 0.5) * 1.6, fz = z + (rnd() - 0.5) * 1.6, h = 0.45 + rnd() * 0.4;
+    gb.tri(fx - 0.04, y - 0.05, fz, fx + 0.04, y - 0.05, fz, fx, y + h, fz, 0.25, 0.5, 0.2);
+    const c = cols[(rnd() * cols.length) | 0];
+    gb.box(fx, y + h - 0.1, fz, 0.32, 0.18, 0.32, c, rnd() * 3);
+  }
+}
+function bush(gb, rnd, x, y, z, col) {
+  const s = 0.9 + rnd() * 0.8;
+  gb.sphere(x, y + 0.4 * s, z, 1.5 * s, 1.0 * s, 1.5 * s, col, 0, rnd() * 3, 0.25);
+  gb.sphere(x + 0.7 * s, y + 0.3 * s, z + 0.4 * s, 0.9 * s, 0.7 * s, 0.9 * s, col, 0, rnd() * 3, 0.3);
+}
+function fern(gb, rnd, x, y, z) {
+  const n = 5, ry = rnd() * 6.28;
+  for (let i = 0; i < n; i++) {
+    const a = ry + (i / n) * 6.28;
+    gb.box(x + Math.cos(a) * 0.8, y + 0.35, z - Math.sin(a) * 0.8, 1.9, 0.08, 0.5, i % 2 ? 0x3c8c3a : 0x2f7a32, a, 0, 0.45);
+  }
+}
+function cactus(gb, rnd, x, y, z) {
+  const h = 3 + rnd() * 3, col = 0x5b8a3c;
+  gb.cyl(x, y - 0.2, z, 0.38, 0.45, h, col, 6);
+  gb.sphere(x, y + h - 0.2, z, 0.38, 0.3, 0.38, col);
+  for (const side of [-1, 1]) {
+    if (rnd() < 0.3) continue;
+    const ah = h * (0.35 + rnd() * 0.3), ry = rnd() * 3;
+    const c = Math.cos(ry) * side, s = Math.sin(ry) * side;
+    gb.box(x + c * 0.6, y + ah, z - s * 0.6, 1.0, 0.45, 0.45, col, ry);
+    gb.cyl(x + c * 1.0, y + ah, z - s * 1.0, 0.25, 0.28, 1.4 + rnd(), col, 5);
+  }
+  if (rnd() < 0.4) gb.sphere(x, y + h + 0.05, z, 0.18, 0.12, 0.18, 0xff5a9a);
+}
+function deadShrub(gb, rnd, x, y, z) {
+  for (let i = 0; i < 4; i++) gb.cyl(x, y - 0.1, z, 0.03, 0.07, 0.8 + rnd() * 0.8, 0x8a6a48, 3, rnd() * 6, 0, (rnd() - 0.5) * 1.4);
+}
+function shell(gb, rnd, x, y, z) {
+  const c = [0xf6e3d0, 0xf2b8a0, 0xe8d2b0, 0xffffff][(rnd() * 4) | 0];
+  gb.cone(x, y - 0.05, z, 0.28, 0.25, c, 5, rnd() * 6);
+}
+function starfish(gb, rnd, x, y, z) {
+  const c = rnd() < 0.5 ? 0xe8703a : 0xd94f6a, ry = rnd() * 6;
+  for (let i = 0; i < 5; i++) { const a = ry + (i / 5) * 6.28; gb.box(x + Math.cos(a) * 0.22, y - 0.02, z - Math.sin(a) * 0.22, 0.5, 0.08, 0.14, c, a); }
+}
+function driftwood(gb, rnd, x, y, z) {
+  gb.cyl(x, y + 0.15, z, 0.18, 0.24, 3 + rnd() * 2, 0xb59a7a, 5, rnd() * 6, 0, Math.PI / 2 - 0.05);
+}
+function crab(gb, rnd, x, y, z) {
+  const ry = rnd() * 6, c = 0xd8401f;
+  gb.sphere(x, y + 0.12, z, 0.32, 0.16, 0.24, c, 0, ry);
+  for (const s of [-1, 1]) {
+    gb.sphere(x + Math.sin(ry) * s * 0.35, y + 0.2, z + Math.cos(ry) * s * 0.35, 0.12, 0.1, 0.12, c);
+    gb.box(x + Math.cos(ry) * 0.15 + Math.sin(ry) * s * 0.12, y + 0.3, z - Math.sin(ry) * 0.15 + Math.cos(ry) * s * 0.12, 0.04, 0.12, 0.04, 0x222222);
+  }
+}
+function turtle(gb, rnd, x, y, z) {
+  const ry = rnd() * 6;
+  gb.sphere(x, y + 0.2, z, 0.9, 0.38, 0.75, 0x5a6b3a, 0, ry);
+  gb.sphere(x + Math.cos(ry) * 0.95, y + 0.2, z - Math.sin(ry) * 0.95, 0.28, 0.22, 0.24, 0x8aa06a, 0, ry);
+}
+function camel(gb, rnd, x, y, z) {
+  const ry = rnd() * 6, c = Math.cos(ry), s = Math.sin(ry), col = 0xc9995a;
+  const at = (fwd, side) => [x + c * fwd + s * side, z - s * fwd + c * side];
+  for (const [f, sd] of [[0.8, 0.35], [0.8, -0.35], [-0.8, 0.35], [-0.8, -0.35]]) { const [px, pz] = at(f, sd); gb.cyl(px, y, pz, 0.1, 0.12, 1.6, col, 4); }
+  let [px, pz] = at(0, 0); gb.sphere(px, y + 1.9, pz, 1.2, 0.5, 0.5, col, 0, ry);
+  [px, pz] = at(0.1, 0); gb.sphere(px, y + 2.45, pz, 0.5, 0.45, 0.4, 0xb8884a, 0, ry); // hump
+  [px, pz] = at(1.25, 0); gb.cyl(px, y + 1.9, pz, 0.14, 0.2, 1.1, col, 4, ry, 0, -0.5);
+  [px, pz] = at(1.6, 0); gb.sphere(px, y + 2.9, pz, 0.38, 0.22, 0.2, col, 0, ry);
+}
+function sheep(gb, rnd, x, y, z) {
+  const ry = rnd() * 6, c = Math.cos(ry), s = Math.sin(ry);
+  gb.sphere(x, y + 0.75, z, 0.75, 0.5, 0.5, 0xf2efe6, 1, ry, 0.08);
+  gb.sphere(x + c * 0.75, y + 0.85, z - s * 0.75, 0.25, 0.22, 0.2, 0x2a2622, 0, ry);
+  for (const [f, sd] of [[0.4, 0.25], [0.4, -0.25], [-0.4, 0.25], [-0.4, -0.25]]) gb.cyl(x + c * f + s * sd, y, z - s * f + c * sd, 0.06, 0.07, 0.45, 0x2a2622, 3);
+}
+function flamingo(gb, rnd, x, y, z) {
+  const ry = rnd() * 6, c = Math.cos(ry), s = Math.sin(ry), pink = 0xf28aa0;
+  gb.cyl(x, y - 0.6, z, 0.035, 0.035, 1.9, 0xd86a80, 3);
+  gb.sphere(x, y + 1.55, z, 0.45, 0.3, 0.25, pink, 0, ry);
+  gb.cyl(x + c * 0.3, y + 1.6, z - s * 0.3, 0.05, 0.06, 0.9, pink, 3, ry, 0, -0.25);
+  gb.sphere(x + c * 0.45, y + 2.5, z - s * 0.45, 0.13, 0.1, 0.1, pink);
+  gb.box(x + c * 0.6, y + 2.45, z - s * 0.6, 0.2, 0.06, 0.06, 0x2a2622, ry);
+}
+function seal(gb, rnd, x, y, z) {
+  const ry = rnd() * 6, c = Math.cos(ry), s = Math.sin(ry);
+  gb.sphere(x, y + 0.3, z, 1.1, 0.4, 0.45, 0x6b6f78, 0, ry);
+  gb.sphere(x + c * 0.95, y + 0.55, z - s * 0.95, 0.3, 0.28, 0.28, 0x6b6f78, 0, ry);
+}
+function lilyPad(gb, rnd, x, y, z) {
+  const r = 0.7 + rnd() * 0.6;
+  gb.cyl(x, y, z, r, r, 0.06, rnd() < 0.5 ? 0x4c8a3a : 0x5c9a42, 7, rnd() * 6);
+  if (rnd() < 0.3) { gb.sphere(x, y + 0.15, z, 0.2, 0.16, 0.2, 0xf6b8d0); gb.sphere(x, y + 0.22, z, 0.08, 0.08, 0.08, 0xffe07a); }
+}
+function kelp(gb, rnd, x, y, z) {
+  for (let i = 0; i < 3; i++) gb.cone(x + (rnd() - 0.5) * 1.5, y - 1.5, z + (rnd() - 0.5) * 1.5, 0.2, 1.4 + rnd() * 1.4, 0x5a6e2a, 3);
+}
+
+const GRASS = {
+  [MED]: [0x7fa848, 0x92b552, 0x6f9a3e], [DESERT]: [0xc2b06a, 0xa8a05a], [SWAMP]: [0x6c7a35, 0x5a6e2f, 0x7f8a3a],
+  [JUNGLE]: [0x3f9a3a, 0x4fae44, 0x2f8a35], [TUNDRA]: [0x7f8f6a, 0x6f8a5c, 0x99a57d], [POLAR]: [0xd8e4ea], 6: [0x82b05c],
+};
+const FLOWERS = {
+  [MED]: [0xff6a6a, 0xffd23f, 0xffffff, 0xd36bff], [JUNGLE]: [0xff4f7a, 0xffa53f, 0xff2fa8], [SWAMP]: [0xf6b8d0, 0xffffff],
+  [TUNDRA]: [0xb8a0ff, 0xffffff, 0xffe680], 6: [0xffd23f, 0xffffff],
+};
+
+function broadleaf(gb, rnd, x, y, z) {
+  const h = 4 + rnd() * 3, lean = (rnd() - 0.5) * 0.25;
+  gb.cyl(x, y - 0.3, z, 0.28, 0.45, h, 0x6a4e34, 5, rnd() * 6, 0, lean);
+  const greens = [0x5f9a3a, 0x4f8a34, 0x6fa844, 0x3f7a30];
+  const n = 2 + ((rnd() * 2) | 0);
+  for (let i = 0; i < n; i++) {
+    const r = 2 + rnd() * 1.4;
+    gb.sphere(x + (rnd() - 0.5) * 2.2 + lean * h, y + h - 0.4 + i * 0.9, z + (rnd() - 0.5) * 2.2, r, r * 0.75, r, greens[(rnd() * 4) | 0], 0, rnd() * 3, 0.18);
+  }
+}
+function shrubs(gb, rnd, x, y, z, col) {
+  // a low clump of 2–3 bushes around a point
+  const n = 2 + ((rnd() * 2) | 0);
+  for (let i = 0; i < n; i++) {
+    const px = x + (rnd() - 0.5) * 3.5, pz = z + (rnd() - 0.5) * 3.5;
+    bush(gb, rnd, px, Y(px, pz, y), pz, col);
+  }
+}
+/** ground height at (x,z), falling back to the cell height */
+function Y(x, z, y) { return GH ? GH(x, z) : y; }
+
+/** extra small stuff on the same land cell (separate seed): grass, flowers, bushes, animals */
+function groundCover(gb, rnd, biome, x, y, z, slope, density) {
+  // meadows clump: lots of grass in some places, sparse in others
+  const lush = vnoise(x * 0.045 + 1.7, z * 0.045 - 2.3);
+  const rich = biome === MED || biome === JUNGLE || biome === SWAMP || biome === TUNDRA || biome === 6;
+  const base = rich ? 7 : biome === DESERT ? 1.2 : 2.5;
+  const tufts = Math.floor(density * base * (0.25 + lush * 1.5) + rnd());
+  const g = GRASS[biome] || GRASS[6];
+  if (biome !== POLAR && slope < 1.3) {
+    const tall = biome === SWAMP || biome === JUNGLE ? 1.4 : 1.0;
+    for (let i = 0; i < tufts; i++) {
+      const tx = x + (rnd() - 0.5) * 10, tz = z + (rnd() - 0.5) * 10, ty = Y(tx, tz, y);
+      if (ty < 0.6) continue; // no grass in the surf
+      gb.plant(ty, 0.32);
+      tuft(gb, rnd, tx, ty, tz, g[(rnd() * g.length) | 0], tall * (0.8 + lush * 0.6));
+      gb.endPlant();
+    }
+  }
+  const r = rnd();
+  const fx = x + (rnd() - 0.5) * 8, fz = z + (rnd() - 0.5) * 8;
+  const fy = Y(fx, fz, y);
+  const beach = fy < 1.8;
   switch (biome) {
     case MED:
-      if (r < 0.16) palm(gb, rnd, jx, y, jz);
-      else if (r < 0.2 && y > 4) baobab(gb, rnd, jx, y, jz);
-      else if (r < 0.28) gb.sphere(jx, y + 0.6, jz, 1.6, 1.1, 1.6, 0x6f9a3e, 0, rnd() * 3, 0.2);
-      else if (r < 0.31) rock(gb, rnd, jx, y, jz, rockCol);
+      if (beach) { if (r < 0.08) shell(gb, rnd, fx, fy, fz); else if (r < 0.11) starfish(gb, rnd, fx, fy, fz); else if (r < 0.13) crab(gb, rnd, fx, fy, fz); else if (r < 0.145) turtle(gb, rnd, fx, fy, fz); else if (r < 0.17) driftwood(gb, rnd, fx, fy, fz); }
+      else if (r < 0.22 * density) { gb.plant(fy, 0.3); flowers(gb, rnd, fx, fy, fz, FLOWERS[MED]); gb.endPlant(); }
+      else if (r < 0.36 * density) { gb.plant(fy, 0.05); bush(gb, rnd, fx, fy, fz, 0x5f8f38); gb.endPlant(); }
+      else if (r < 0.38) sheep(gb, rnd, fx, fy, fz);
       break;
     case DESERT:
-      if (r < 0.1 && y < 4) datePalm(gb, rnd, jx, y, jz);
-      else if (r < 0.13) acacia(gb, rnd, jx, y, jz);
-      else if (r < 0.17) rock(gb, rnd, jx, y, jz, rockCol);
-      else if (r < 0.178 && y > 3) derrick(gb, glow, rnd, jx, y, jz);
-      break;
-    case SWAMP:
-      if (r < 0.38) mangrove(gb, rnd, jx, y, jz);
-      else if (r < 0.55) reeds(gb, rnd, jx, y, jz);
+      if (r < 0.08) { gb.plant(fy, 0.02); cactus(gb, rnd, fx, fy, fz); gb.endPlant(); }
+      else if (r < 0.16) deadShrub(gb, rnd, fx, fy, fz);
+      else if (r < 0.17 && !beach) camel(gb, rnd, fx, fy, fz);
+      else if (beach && r < 0.22) shell(gb, rnd, fx, fy, fz);
+      else if (r < 0.26) rock(gb, rnd, fx, fy, fz, BIOMES[DESERT].rock, 0.35);
       break;
     case JUNGLE:
-      if (y < 3 && r < 0.2) palm(gb, rnd, jx, y, jz);
-      else if (r < 0.42) rainTree(gb, rnd, jx, y, jz);
-      else if (r < 0.55) bananaPlant(gb, rnd, jx, y, jz);
-      else if (r < 0.58) rock(gb, rnd, jx, y, jz, rockCol);
+      gb.plant(fy, 0.12);
+      if (r < 0.45 * density) fern(gb, rnd, fx, fy, fz);
+      else if (r < 0.58 * density) flowers(gb, rnd, fx, fy, fz, FLOWERS[JUNGLE]);
+      else if (r < 0.72 * density) bush(gb, rnd, fx, fy, fz, 0x2f7d32);
+      gb.endPlant();
+      if (beach && r > 0.9) turtle(gb, rnd, fx, fy, fz);
+      break;
+    case SWAMP:
+      gb.plant(fy, 0.12);
+      if (r < 0.35 * density) fern(gb, rnd, fx, fy, fz);
+      else if (r < 0.44) flowers(gb, rnd, fx, fy, fz, FLOWERS[SWAMP]);
+      gb.endPlant();
       break;
     case TUNDRA:
-      if (r < 0.2) cabbage(gb, rnd, jx, y, jz);
-      else if (r < 0.32) rock(gb, rnd, jx, y, jz, rockCol);
-      else if (r < 0.36) gb.sphere(jx, y + 0.5, jz, 1.4, 0.9, 1.4, 0x4f6b45, 0, rnd() * 3, 0.2);
+      if (r < 0.16 * density) { gb.plant(fy, 0.3); flowers(gb, rnd, fx, fy, fz, FLOWERS[TUNDRA]); gb.endPlant(); }
+      else if (r < 0.2 && !beach) sheep(gb, rnd, fx, fy, fz);
+      else if (r < 0.28) rock(gb, rnd, fx, fy, fz, BIOMES[TUNDRA].rock, 0.4);
       break;
     case POLAR:
-      if (r < 0.06) iceSpire(gb, rnd, jx, y, jz);
-      else if (r < 0.1) rock(gb, rnd, jx, y, jz, rockCol);
-      else if (r < 0.14 && y < 6) { for (let i = 0; i < 3; i++) penguin(gb, rnd, jx + (rnd() - 0.5) * 5, y, jz + (rnd() - 0.5) * 5); }
+      if (beach && r < 0.06) seal(gb, rnd, fx, fy, fz);
+      else if (r < 0.12) rock(gb, rnd, fx, fy, fz, 0xe8f2f6, 0.5);
       break;
     default:
-      if (r < 0.2) palm(gb, rnd, jx, y, jz);
-      else if (r < 0.25) rock(gb, rnd, jx, y, jz, rockCol);
+      if (beach) { if (r < 0.07) shell(gb, rnd, fx, fy, fz); else if (r < 0.09) crab(gb, rnd, fx, fy, fz); else if (r < 0.12) driftwood(gb, rnd, fx, fy, fz); }
+      else if (r < 0.2 * density) { gb.plant(fy, 0.3); flowers(gb, rnd, fx, fy, fz, FLOWERS[6]); gb.endPlant(); }
+      else if (r < 0.34 * density) { gb.plant(fy, 0.05); bush(gb, rnd, fx, fy, fz, 0x5f8f38); gb.endPlant(); }
+  }
+}
+
+// placement slots inside a 10 m cell for the extra tree passes
+const SLOTS = [[0, 0], [-2.6, -2.6], [2.6, 2.6], [2.6, -2.6], [-2.6, 2.6]];
+
+/** vegetation/props at a land grid point. returns nothing. */
+export function decorate(gb, glow, biome, x, y, z, slope, density) {
+  groundCover(gb, rng(((x * 19349663) ^ (z * 83492791)) >>> 0), biome, x, y, z, slope, density);
+  const rockCol = BIOMES[biome].rock;
+  // forests clump into groves with clearings between them
+  const grove = 0.35 + vnoise(x * 0.02 + 3.1, z * 0.02 - 7.7) * 1.3;
+  const tries = density >= 1 ? 3 : density >= 0.8 ? 2 : 1;
+  for (let t = 0; t < tries; t++) {
+    const rnd = rng((((x * 73856093) ^ (z * 19349663)) + t * 7919) >>> 0);
+    const r = rnd() / (density * (t === 0 ? 1 : grove * 0.8));
+    const sp = tries > 1 ? 2.6 : 4;
+    const jx = x + SLOTS[t][0] + (rnd() - 0.5) * 2 * sp, jz = z + SLOTS[t][1] + (rnd() - 0.5) * 2 * sp;
+    const jy = Y(jx, jz, y);
+    if (jy < 0.8) continue;
+    if (slope > 1.4) { if (r < 0.12) rock(gb, rnd, jx, jy, jz, rockCol, 1.3); continue; }
+    const P2 = (k, fn) => { gb.plant(jy, k); fn(); gb.endPlant(); };
+    switch (biome) {
+      case MED:
+        if (r < 0.18) P2(0.035, () => palm(gb, rnd, jx, jy, jz, 0.85 + rnd() * 0.3));
+        else if (r < 0.22 && jy > 4 && t === 0) P2(0.015, () => baobab(gb, rnd, jx, jy, jz));
+        else if (r < 0.32) P2(0.03, () => broadleaf(gb, rnd, jx, jy, jz));
+        else if (r < 0.42) P2(0.05, () => shrubs(gb, rnd, jx, jy, jz, 0x6f9a3e));
+        else if (r < 0.45 && t === 0) rock(gb, rnd, jx, jy, jz, rockCol);
+        break;
+      case DESERT:
+        if (r < 0.1 && jy < 4) P2(0.035, () => datePalm(gb, rnd, jx, jy, jz));
+        else if (r < 0.15) P2(0.03, () => acacia(gb, rnd, jx, jy, jz));
+        else if (r < 0.19 && t === 0) rock(gb, rnd, jx, jy, jz, rockCol);
+        else if (r < 0.198 && jy > 3 && t === 0) derrick(gb, glow, rnd, jx, jy, jz);
+        break;
+      case SWAMP:
+        if (r < 0.42) P2(0.025, () => mangrove(gb, rnd, jx, jy, jz));
+        else if (r < 0.62) P2(0.12, () => reeds(gb, rnd, jx, jy, jz));
+        break;
+      case JUNGLE:
+        if (jy < 3 && r < 0.24) P2(0.035, () => palm(gb, rnd, jx, jy, jz));
+        else if (r < 0.5) P2(0.02, () => rainTree(gb, rnd, jx, jy, jz));
+        else if (r < 0.66) P2(0.09, () => bananaPlant(gb, rnd, jx, jy, jz));
+        else if (r < 0.69 && t === 0) rock(gb, rnd, jx, jy, jz, rockCol);
+        break;
+      case TUNDRA:
+        if (r < 0.16) cabbage(gb, rnd, jx, jy, jz);
+        else if (r < 0.26 && t === 0) rock(gb, rnd, jx, jy, jz, rockCol);
+        else if (r < 0.36) P2(0.05, () => shrubs(gb, rnd, jx, jy, jz, 0x4f6b45));
+        break;
+      case POLAR:
+        if (t > 0) break;
+        if (r < 0.06) iceSpire(gb, rnd, jx, jy, jz);
+        else if (r < 0.1) rock(gb, rnd, jx, jy, jz, rockCol);
+        else if (r < 0.15 && jy < 6) { for (let i = 0; i < 3; i++) { const px = jx + (rnd() - 0.5) * 5, pz = jz + (rnd() - 0.5) * 5; penguin(gb, rnd, px, Y(px, pz, jy), pz); } }
+        break;
+      default:
+        if (r < 0.16) P2(0.035, () => palm(gb, rnd, jx, jy, jz, 0.8 + rnd() * 0.35));
+        else if (r < 0.26) P2(0.03, () => broadleaf(gb, rnd, jx, jy, jz));
+        else if (r < 0.36) P2(0.05, () => shrubs(gb, rnd, jx, jy, jz, 0x5f8f38));
+        else if (r < 0.4 && t === 0) rock(gb, rnd, jx, jy, jz, rockCol);
+    }
+  }
+}
+
+/** shallow water / surf line (-2.5 < h < 1): lily pads, reeds, kelp, wading birds, surf rocks */
+export function decorateShore(gb, biome, x, h, z, density) {
+  const rnd = rng(((x * 2654435761) ^ (z * 40503)) >>> 0);
+  const r = rnd() / density;
+  const jx = x + (rnd() - 0.5) * 8, jz = z + (rnd() - 0.5) * 8;
+  const wet = h < -0.2;
+  switch (biome) {
+    case SWAMP:
+      if (wet && r < 0.35) for (let i = 0; i < 3; i++) lilyPad(gb, rnd, jx + (rnd() - 0.5) * 6, 0.05, jz + (rnd() - 0.5) * 6);
+      else if (r < 0.5) { gb.plant(Math.min(h, 0) - 0.3, 0.12); reeds(gb, rnd, jx, Math.max(h, -0.3), jz); gb.endPlant(); }
+      else if (wet && r < 0.53) flamingo(gb, rnd, jx, 0, jz);
+      break;
+    case MED: case JUNGLE:
+      if (wet && r < 0.05) flamingo(gb, rnd, jx, 0, jz);
+      else if (wet && h < -1 && r < 0.14) { gb.plant(h - 1.5, 0.12); kelp(gb, rnd, jx, h, jz); gb.endPlant(); }
+      else if (r < 0.19) rock(gb, rnd, jx, Math.min(h, -0.2), jz, BIOMES[biome].rock, 0.6);
+      break;
+    case POLAR: case TUNDRA:
+      if (r < 0.1) rock(gb, rnd, jx, Math.min(h, -0.3), jz, biome === POLAR ? 0xe8f2f6 : BIOMES[biome].rock, 0.7);
+      else if (biome === POLAR && wet && r < 0.13) gb.cyl(jx, -0.3, jz, 1.5 + rnd() * 2, 2 + rnd() * 2, 0.7, 0xeef6fa, 6, rnd() * 3); // ice floe
+      break;
+    default:
+      if (r < 0.08) rock(gb, rnd, jx, Math.min(h, -0.2), jz, BIOMES[biome].rock, 0.6);
   }
 }
 

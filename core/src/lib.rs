@@ -1785,6 +1785,19 @@ pub extern "C" fn debug_spawn_foe(kind: u32, distance: f32) -> i32 {
     write_foes();
     slot as i32
 }
+/// debug/testing: move the boat (stopped) and set the time of day (0..1, <0 keeps it)
+#[no_mangle]
+pub extern "C" fn debug_teleport(x: f32, z: f32, heading: f32, day_frac: f32) {
+    let gm = g();
+    gm.bx = x;
+    gm.bz = z;
+    gm.heading = heading;
+    gm.speed = 0.0;
+    if day_frac >= 0.0 {
+        gm.time = (day_frac % 1.0) * DAY_LEN;
+    }
+    write_outputs(0.0);
+}
 /// seconds until the cannon is ready again
 #[no_mangle]
 pub extern "C" fn cannon_cooldown() -> f32 {

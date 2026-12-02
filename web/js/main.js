@@ -3,7 +3,8 @@ import * as THREE from 'three';
 import { loadCore } from './core.js';
 import { resolveQuality, isTouch } from './quality.js';
 import { buildAtlas, CELL } from './atlas.js';
-import { Ocean } from './ocean.js';
+import { Ocean, waveState } from './ocean.js';
+import { Wildlife } from './wildlife.js';
 import { Sky } from './sky.js';
 import { World } from './terrain.js';
 import { Spots } from './spots.js';
@@ -33,6 +34,8 @@ async function main() {
   let pr = Math.min(window.devicePixelRatio || 1, Q.maxPR);
   renderer.setPixelRatio(pr);
   renderer.setSize(innerWidth, innerHeight, false);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.3;
 
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(0xcfe2ee, Q.view * 0.35, Q.view);
@@ -51,6 +54,23 @@ async function main() {
     glow: new THREE.MeshBasicMaterial({ vertexColors: true }),
     boatGlow: new THREE.MeshBasicMaterial({ vertexColors: true }),
   };
+  // Wind: anything built in GeoBuilder "plant mode" carries an aSway weight; trees, palms,
+  // grass and reeds sway in the vertex shader (towns/boats have no aSway → untouched).
+  const windU = { uTime: { value: 0 }, uWind: { value: 1 } };
+  mats.world.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = windU.uTime; sh.uniforms.uWind = windU.uWind;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aSway;\nuniform float uTime, uWind;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        if (aSway > 0.0) {
+          vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
+          float ph = wp.x * 0.11 + wp.z * 0.07;
+          float gust = 0.55 + 0.45 * sin(uTime * 0.37 + wp.x * 0.004 + wp.z * 0.003);
+          float s = (sin(uTime * 1.7 + ph) * 0.65 + sin(uTime * 3.3 + ph * 1.9) * 0.25) * gust;
+          transformed.x += s * aSway * uWind;
+          transformed.z += s * aSway * uWind * 0.6;
+        }`);
+  };
   const smoke = new Smoke(scene, atlas, Q.smokePer);
   const ocean = new Ocean(scene, core, Q);
   const sky = new Sky(scene, Q, mats);
@@ -61,6 +81,7 @@ async function main() {
   const boatSmoke = new Trail(scene, atlas, 90, { cell: CELL.smoke, life: 3.2, size: 1.5, grow: 6, color: 0x9a9590, alpha: 0.55 });
   const boat = new Boat(scene, mats, Q, foam, boatSmoke);
   const foes = new Foes(scene, core, mats, foam, boatSmoke);
+  const wildlife = new Wildlife(scene, core, Q, foam);
   const cannon = new Cannon(scene, foam, boatSmoke);
   const waypoint = new Waypoint(scene);
   const orbit = new OrbitFollow(camera, (x, z) => core.heightAt(x, z));
@@ -134,7 +155,7 @@ async function main() {
   $('fire-btn').addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); fire(); });
 
   // ?debug in the URL exposes internals for testing in the console
-  if (new URLSearchParams(location.search).has('debug')) window.bb = { core, input, ui, tutorial, audio, fire, spawn: (k = 0, d = 60) => core.e.debug_spawn_foe(k, d) };
+  if (new URLSearchParams(location.search).has('debug')) window.bb = { core, scene, renderer, camera, input, ui, tutorial, audio, fire, spawn: (k = 0, d = 60) => core.e.debug_spawn_foe(k, d), tp: (x, z, h = 0, t = -1) => core.e.debug_teleport(x, z, h, t) };
 
   let nearest = -1;
   function doAction() {
@@ -322,6 +343,9 @@ async function main() {
     ou.uLightAmt.value = Lt.night;
     ou.uWaveAmp.value = 1 + ((W.waves ?? 1) - 1) * wx.intensity;
     ou.uTea.value = W.tea ? wx.intensity * 0.6 : 0;
+    ou.uTop.value.copy(sky.uniforms.uTop.value); ou.uHor.value.copy(sky.uniforms.uHor.value); ou.uNight.value = Lt.night;
+    waveState.amp = ou.uWaveAmp.value;
+    windU.uTime.value = tt; windU.uWind.value = 1 + (W.wind || 0) * wx.intensity * 0.05;
     mats.glow.color.setScalar(0.45 + Lt.night * 0.75);
     mats.boatGlow.color.setScalar(0.55 + Lt.night * 0.6);
 
@@ -329,6 +353,7 @@ async function main() {
     boat.update(dt, tt, bx, bz, st[S.HEADING], st[S.SPEED], ctl.turn, Lt.night, st[S.LIGHT_R]);
     foes.update(dt, tt);
     cannon.update(dt, tt);
+    wildlife.update(dt, tt, bx, bz, { night: Lt.night > 0.5, storm: (W.waves ?? 1) > 1.3 ? wx.intensity : 0, biome: st[S.BIOME] });
     foam.update(tt, cam, lightAmt);
     boatSmoke.update(tt, cam, lightAmt);
     smoke.update(tt, cam, lightAmt);

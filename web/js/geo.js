@@ -51,7 +51,28 @@ function roofGeo() {
 }
 
 export class GeoBuilder {
-  constructor() { this.pos = []; this.col = []; }
+  constructor() { this.pos = []; this.col = []; this.sw = null; this.plantBase = null; this.plantK = 0; }
+
+  /**
+   * Plant mode: vertices added until endPlant() get a wind-sway weight that grows with
+   * height above `baseY` (read by the world shader), and are darkened near the ground
+   * (cheap baked ambient occlusion).
+   */
+  plant(baseY, k = 0.05) {
+    if (!this.sw) this.sw = new Array(this.pos.length / 3).fill(0);
+    this.plantBase = baseY; this.plantK = k;
+    return this;
+  }
+  endPlant() { this.plantBase = null; return this; }
+  _swayPush(y, i) {
+    if (!this.sw) return;
+    if (this.plantBase === null) { this.sw.push(0); return; }
+    const up = Math.max(0, y - this.plantBase);
+    this.sw.push(Math.min(1.5, up * this.plantK));
+    // small, bendy plants (high k) get only a hint of AO; trees get a dark trunk base
+    const ao = Math.min(1, 0.55 + Math.min(0.3, this.plantK * 0.9) + up * 0.18);
+    const C = this.col; C[i] *= ao; C[i + 1] *= ao; C[i + 2] *= ao;
+  }
 
   _push(arr, x, y, z, sx, sy, sz, ry, color, rx, rz, jitter) {
     _e.set(rx, ry, rz, 'YXZ');
@@ -62,8 +83,10 @@ export class GeoBuilder {
     const P = this.pos, C = this.col, e = _m.elements;
     for (let i = 0; i < arr.length; i += 3) {
       const ax = arr[i], ay = arr[i + 1], az = arr[i + 2];
-      P.push(e[0] * ax + e[4] * ay + e[8] * az + e[12], e[1] * ax + e[5] * ay + e[9] * az + e[13], e[2] * ax + e[6] * ay + e[10] * az + e[14]);
+      const wy = e[1] * ax + e[5] * ay + e[9] * az + e[13];
+      P.push(e[0] * ax + e[4] * ay + e[8] * az + e[12], wy, e[2] * ax + e[6] * ay + e[10] * az + e[14]);
       C.push(_c.r, _c.g, _c.b);
+      this._swayPush(wy, C.length - 3);
     }
     return this;
   }
@@ -114,17 +137,34 @@ export class GeoBuilder {
   /** raw triangle with a flat colour */
   tri(ax, ay, az, bx, by, bz, cx, cy, cz, r, g, b) {
     this.pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-    this.col.push(r, g, b, r, g, b, r, g, b);
+    const C = this.col;
+    C.push(r, g, b); this._swayPush(ay, C.length - 3);
+    C.push(r, g, b); this._swayPush(by, C.length - 3);
+    C.push(r, g, b); this._swayPush(cy, C.length - 3);
   }
   get vertexCount() { return this.pos.length / 3; }
   build() {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.pos), 3));
     g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(this.col), 3));
+    if (this.sw) g.setAttribute('aSway', new THREE.BufferAttribute(new Float32Array(this.sw), 1));
     g.computeBoundingSphere();
-    this.pos = this.col = null;
+    this.pos = this.col = this.sw = null;
     return g;
   }
+}
+
+/** smooth 2D value noise in [0,1] (deterministic, no tables) */
+function hash2(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) & 0xffff) / 0xffff;
+}
+export function vnoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz;
 }
 
 /** deterministic hash rng */
