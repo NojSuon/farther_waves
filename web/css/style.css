@@ -211,7 +211,7 @@ body.touch .hud-bl { bottom: calc(12px + var(--safe-b)); left: 50%; transform: t
 #menu { z-index: 30; background: radial-gradient(ellipse at center, rgba(20, 12, 8, .25), rgba(12, 8, 5, .8)); }
 .menu-card { text-align: center; width: min(420px, 100%); }
 .menu-card h1 { font-family: var(--display); color: var(--brass-hi); font-size: clamp(38px, 9vw, 72px); margin: 0; text-shadow: 0 4px 0 #3d2a0b, 0 0 24px rgba(243, 210, 122, .35); }
-.menu-tag { margin: 4px 0 18px; font-size: 16px; opacity: .9; }
+.menu-card h1 { margin-bottom: 20px; }
 .menu-gears { font-size: 34px; display: flex; justify-content: center; gap: 2px; }
 .menu-gears span { display: inline-block; animation: spin 6s linear infinite; }
 .menu-gears span + span { animation-direction: reverse; margin-top: 16px; }
