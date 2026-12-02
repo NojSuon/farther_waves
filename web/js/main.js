@@ -1,4 +1,4 @@
-// Brass & Bait — bootstrap + main loop.
+// Farther Waves — bootstrap + main loop.
 import * as THREE from 'three';
 import { loadCore } from './core.js';
 import { resolveQuality, isTouch } from './quality.js';

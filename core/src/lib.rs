@@ -1,4 +1,4 @@
-//! Brass & Bait — simulation core.
+//! Farther Waves — simulation core.
 //!
 //! Compiled to `wasm32-unknown-unknown` with NO dependencies and NO allocations.
 //! All state lives in fixed statics; JavaScript reads them zero-copy through

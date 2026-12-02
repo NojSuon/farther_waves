@@ -75,7 +75,7 @@ fn main() {
     let root = std::env::current_dir().unwrap().join("web");
     let host = if lan { "0.0.0.0" } else { "127.0.0.1" };
     let listener = TcpListener::bind((host, port)).expect("could not bind port");
-    println!("Brass & Bait running at http://localhost:{port}  (serving {})", root.display());
+    println!("Farther Waves running at http://localhost:{port}  (serving {})", root.display());
     if lan {
         println!("LAN mode: open http://<this-pc-ip>:{port} on your phone/iPad");
     }

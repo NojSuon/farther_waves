@@ -1,4 +1,4 @@
-# Brass & Bait — Farther Waves
+# Farther Waves
 
 A funny, low-poly, steampunk fishing-and-trading game set on a fictional
 industrial-revolution **Indian Ocean**. Sail a googly-eyed paddle-tug between
